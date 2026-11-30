@@ -10,9 +10,9 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QLineEdit, QPushButton, QFileDialog, QCheckBox, QProgressBar, QSlider,
     QTextEdit, QFrame, QMessageBox, QGroupBox, QStackedWidget, QComboBox,
-    QTabWidget, QDialog
+    QTabWidget, QDialog, QApplication
 )
-from PySide6.QtCore import Qt, Signal, QSettings, QUrl
+from PySide6.QtCore import Qt, Signal, QSettings, QUrl, QObject, QRunnable, QThreadPool
 from PySide6.QtGui import QTextCursor, QDragEnterEvent, QDragMoveEvent, QDragLeaveEvent, QDropEvent, QDesktopServices
 
 from raw_sorter import RawSorterWorker
@@ -22,6 +22,7 @@ from album import (
 )
 from indicator_sphere import IndicatorSphere
 from splash_overlay import SplashOverlay
+from clipboard_wheel import TacticalClipboardController
 
 DARK_STYLE_SHEET = """
 QMainWindow {
@@ -365,6 +366,24 @@ class _KeyCaptureDialog(QDialog):
             self.accept()
 
 
+class _CacheInfoSignals(QObject):
+    completed = Signal(dict)
+
+
+class _CacheInfoTask(QRunnable):
+    """在线程池中分类统计 thumbs / avatars / meta 缓存占用"""
+
+    def __init__(self, root: Path):
+        super().__init__()
+        self.root = root
+        self.signals = _CacheInfoSignals()
+
+    def run(self):
+        from cache_layout import scan_cache_breakdown
+        stats = scan_cache_breakdown(self.root)
+        self.signals.completed.emit(stats)
+
+
 # ==============================================================================
 # 系统设置组件
 # ==============================================================================
@@ -374,6 +393,8 @@ class SettingsPageWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.worker = None
+        self._cache_info_running = False
+        self._cache_info_refresh_pending = False
         self._init_ui()
 
     def _init_ui(self):
@@ -441,6 +462,24 @@ class SettingsPageWidget(QWidget):
         hint_scroll.setStyleSheet("color: #71717a; font-size: 11px;")
         gp_layout.addWidget(hint_scroll)
 
+        gp_layout.addWidget(QLabel("🗺️ 地图滚轮灵敏度 (控制地图缩放与平移幅度):"))
+        h_map_wheel = QHBoxLayout()
+        self.slider_map_wheel = QSlider(Qt.Horizontal)
+        self.slider_map_wheel.setRange(10, 150)
+        self.slider_map_wheel.setValue(40)
+        self.slider_map_wheel.setFixedWidth(200)
+        h_map_wheel.addWidget(self.slider_map_wheel)
+
+        self.lbl_map_wheel_val = QLabel("40% (高德原味)")
+        self.lbl_map_wheel_val.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
+        h_map_wheel.addWidget(self.lbl_map_wheel_val)
+        h_map_wheel.addStretch()
+        gp_layout.addLayout(h_map_wheel)
+
+        hint_map_wheel = QLabel("💡 提示：默认 40% 接近高德原生阻尼手感；数值越小越细腻，即时生效无需重启。")
+        hint_map_wheel.setStyleSheet("color: #71717a; font-size: 11px;")
+        gp_layout.addWidget(hint_map_wheel)
+
         from raw_fusion import (
             is_raw_decode_enabled, set_raw_decode_enabled,
             get_raw_decode_scope, set_raw_decode_scope,
@@ -505,6 +544,28 @@ class SettingsPageWidget(QWidget):
         hint_xmp.setStyleSheet("color: #71717a; font-size: 11px;")
         gp_layout.addWidget(hint_xmp)
 
+        gp_layout.addWidget(QLabel("📦 4. 连拍聚类识别算法强度 (针对半自动快速单点与微调姿态):"))
+        self.combo_burst_sensitivity = QComboBox()
+        self.combo_burst_sensitivity.addItem("🏭 原厂模式 (纯硬件 · 只认相机/手机硬件连拍标识，单拍绝不合并)", "hardware")
+        self.combo_burst_sensitivity.addItem("⚡ 正常模式 (推荐 · 硬件连拍优先隔离封组 + 残余散片 20s 智能归组)", "normal")
+        self.combo_burst_sensitivity.addItem("🔒 严格模式 (硬件连拍优先隔离封组 + 残余散片 4s 严苛匹配)", "strict")
+        self.combo_burst_sensitivity.addItem("🌊 宽松模式 (不拆快门波次 · 同机位 20s 内连续拍摄全部聚拢)", "loose")
+        _st_burst = QSettings("AnicropGeeks", "AnicropStudio")
+        saved_burst_sens = _st_burst.value("burst_sensitivity", "normal")
+        idx_burst = self.combo_burst_sensitivity.findData(saved_burst_sens)
+        if idx_burst >= 0:
+            self.combo_burst_sensitivity.setCurrentIndex(idx_burst)
+        self.combo_burst_sensitivity.currentIndexChanged.connect(
+            lambda: QSettings("AnicropGeeks", "AnicropStudio").setValue(
+                "burst_sensitivity", self.combo_burst_sensitivity.currentData()
+            )
+        )
+        gp_layout.addWidget(self.combo_burst_sensitivity)
+
+        hint_burst_sens = QLabel("💡 提示：【原厂】只信机身硬件连拍标签；【正常/严格】硬件段强锁隔离、其余散片独立判断；【宽松】同场景 20 秒内一锅端。")
+        hint_burst_sens.setStyleSheet("color: #71717a; font-size: 11px;")
+        gp_layout.addWidget(hint_burst_sens)
+
         gp_layout.addWidget(QLabel("🧪 4. 暗房选片模式选择 (决定初始状态与选片心流):"))
         self.combo_cull_mode = QComboBox()
         self.combo_cull_mode.addItem("批量亮片选暗片（默认全保留，手动剔除废片）", "reject")
@@ -527,17 +588,31 @@ class SettingsPageWidget(QWidget):
         gp_layout.addWidget(self.lbl_cache_size)
 
         h3 = QHBoxLayout()
-        self.btn_clear_cache = QPushButton("🗑️ 清除缓存")
+        h3.setSpacing(6)
+        self.btn_clear_thumbs = QPushButton("🖼️ 仅清缩略图")
+        self.btn_clear_thumbs.clicked.connect(lambda: self._clear_cache("thumbs"))
+        h3.addWidget(self.btn_clear_thumbs)
+
+        self.btn_clear_avatars = QPushButton("🧑‍🤝‍🧑 仅清头像人脸")
+        self.btn_clear_avatars.clicked.connect(lambda: self._clear_cache("avatars"))
+        h3.addWidget(self.btn_clear_avatars)
+
+        self.btn_clear_meta = QPushButton("📍 仅清 GPS/星级/分类")
+        self.btn_clear_meta.clicked.connect(lambda: self._clear_cache("meta"))
+        h3.addWidget(self.btn_clear_meta)
+
+        self.btn_clear_cache = QPushButton("🧨 全部清空")
         self.btn_clear_cache.setObjectName("DangerBtn")
-        self.btn_clear_cache.clicked.connect(self._clear_cache)
+        self.btn_clear_cache.clicked.connect(lambda: self._clear_cache("all"))
         h3.addWidget(self.btn_clear_cache)
-        btn_refresh_cache = QPushButton("刷新统计")
+
+        btn_refresh_cache = QPushButton("🔄 刷新")
         btn_refresh_cache.clicked.connect(self._refresh_cache_info)
         h3.addWidget(btn_refresh_cache)
         h3.addStretch()
         gp_layout.addLayout(h3)
 
-        hint3 = QLabel("💡 清除仅删除缩略图缓存，不影响任何原始照片；下次浏览相册会重新预热。")
+        hint3 = QLabel("💡 提示：缩略图、头像聚类、GPS/星级等元数据已彻底分仓存储；换新版本时可直接迁移 avatars 与 meta 目录。")
         hint3.setStyleSheet("color: #71717a; font-size: 11px;")
         gp_layout.addWidget(hint3)
 
@@ -696,6 +771,92 @@ class SettingsPageWidget(QWidget):
                 self.edit_def_remote_dir.setText(d)
         btn_b_def_remote.clicked.connect(_on_browse_def_remote)
 
+        from map_view import _decrypt_secret, _encrypt_secret
+        gp_layout.addWidget(QLabel("🗺️ 7. 高德地图 Web JS API 密钥 (DPAPI 本机加密存储):"))
+        h_amap = QHBoxLayout()
+        self.edit_amap_key = QLineEdit(_decrypt_secret(str(QSettings("AnicropGeeks", "AnicropStudio").value("amap_js_key", ""))))
+        self.edit_amap_key.setEchoMode(QLineEdit.Password)
+        self.edit_amap_key.setPlaceholderText("高德 Web端(JS API) Key...")
+        self.edit_amap_key.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("amap_js_key", _encrypt_secret(v.strip())))
+        h_amap.addWidget(self.edit_amap_key)
+
+        self.edit_amap_sec = QLineEdit(_decrypt_secret(str(QSettings("AnicropGeeks", "AnicropStudio").value("amap_js_sec", ""))))
+        self.edit_amap_sec.setEchoMode(QLineEdit.Password)
+        self.edit_amap_sec.setPlaceholderText("安全密钥 (securityJsCode)...")
+        self.edit_amap_sec.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("amap_js_sec", _encrypt_secret(v.strip())))
+        h_amap.addWidget(self.edit_amap_sec)
+        gp_layout.addLayout(h_amap)
+
+        self.cb_gps_perf_mode = QCheckBox("⚡ GPS 写入性能模式 (同目录存在 JPG 时，按文件名将 JPG 的 GPS 直接写入 RAW)")
+        self.cb_gps_perf_mode.setStyleSheet("color: #4ade80; font-weight: 500;")
+        self.cb_gps_perf_mode.setChecked(QSettings("AnicropGeeks", "AnicropStudio").value("gps_sync_perf_mode", False, type=bool))
+        self.cb_gps_perf_mode.toggled.connect(
+            lambda val: QSettings("AnicropGeeks", "AnicropStudio").setValue("gps_sync_perf_mode", val)
+        )
+        gp_layout.addWidget(self.cb_gps_perf_mode)
+        hint_gps_perf = QLabel("💡 提示：开启后可跳过大体积 RAW 的时间戳与轨迹插值计算，直接复用同名 JPG 的坐标；单 RAW 仍自动回退轨迹匹配。")
+        hint_gps_perf.setStyleSheet("color: #71717a; font-size: 11px;")
+        gp_layout.addWidget(hint_gps_perf)
+
+        from win_integration import (
+            is_system_integrated, register_system_integration,
+            unregister_system_integration, open_windows_default_apps_settings
+        )
+
+        gp_layout.addWidget(QLabel("🪟 9. Windows 系统集成与默认应用管理:"))
+        win_box = QFrame()
+        win_box.setStyleSheet("background-color: #18181e; border: 1px solid #27272f; border-radius: 6px; padding: 10px;")
+        wb_l = QVBoxLayout(win_box)
+        wb_l.setSpacing(8)
+
+        self.lbl_win_status = QLabel()
+        self._refresh_win_integration_status()
+        wb_l.addWidget(self.lbl_win_status)
+
+        h_wb = QHBoxLayout()
+        h_wb.setSpacing(8)
+
+        btn_reg = QPushButton("🔗 一键注册右键菜单 & 开始菜单搜索")
+        btn_reg.setStyleSheet("QPushButton { background-color: #0284c7; color: white; font-weight: bold; padding: 6px 14px; } QPushButton:hover { background-color: #0369a1; }")
+        btn_reg.clicked.connect(self._on_register_system)
+        h_wb.addWidget(btn_reg)
+
+        btn_default = QPushButton("⚙️ 打开系统「默认应用」设置")
+        btn_default.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; font-weight: bold; padding: 6px 14px; } QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }")
+        btn_default.setToolTip("注册后点击此处打开 Windows 设置，可直接将 Anicrop Studio 设为默认照片/RAW查看器")
+        btn_default.clicked.connect(open_windows_default_apps_settings)
+        h_wb.addWidget(btn_default)
+
+        btn_unreg = QPushButton("🗑️ 清理系统集成")
+        btn_unreg.setObjectName("DangerBtn")
+        btn_unreg.clicked.connect(self._on_unregister_system)
+        h_wb.addWidget(btn_unreg)
+
+        h_wb.addStretch()
+        wb_l.addLayout(h_wb)
+
+        hint_win = QLabel(
+            "💡 纯用户级绿色注册 (免 UAC 弹窗)：\n"
+            "• 注册后按 Win+S 搜 Anicrop 秒出，任何文件夹右键可见「📸 在 Anicrop Studio 中打开」；\n"
+            "• 点击「打开系统默认应用设置」，可将 JPG/PNG/CR3/ARW/NEF 一键指派给本软件；\n"
+            "• 外部直接双击或右键打开照片时，毫秒级直达大图验焦与对焦框！"
+        )
+        hint_win.setStyleSheet("color: #71717a; font-size: 11px; line-height: 1.4;")
+        wb_l.addWidget(hint_win)
+        gp_layout.addWidget(win_box)
+
+        self.cb_item_subclass = QCheckBox("🏷️ 物品分类显示具体子类名 (如 物品(手机) / 默认关闭仅显示 物品)")
+        self.cb_item_subclass.setStyleSheet("color: #e4e4e7; font-weight: 500;")
+        _st_cls = QSettings("AnicropGeeks", "AnicropStudio")
+        self.cb_item_subclass.setChecked(_st_cls.value("classify_show_item_detail", False, type=bool))
+        self.cb_item_subclass.toggled.connect(
+            lambda val: QSettings("AnicropGeeks", "AnicropStudio").setValue("classify_show_item_detail", val)
+        )
+        gp_layout.addWidget(self.cb_item_subclass)
+        hint_item_sub = QLabel("💡 提示：开启后物品标签带具体名称如 物品(手机)；关闭后保持清爽统一标为 物品。")
+        hint_item_sub.setStyleSheet("color: #71717a; font-size: 11px;")
+        gp_layout.addWidget(hint_item_sub)
+
         g_layout.addWidget(group_pref)
         g_layout.addStretch()
 
@@ -728,12 +889,26 @@ class SettingsPageWidget(QWidget):
         self.slider_scroll_step.setValue(saved_step)
         self._update_scroll_step_label(saved_step)
         self.slider_scroll_step.valueChanged.connect(self._on_scroll_step_changed)
+        
+        
 
         self.combo_cull_mode.blockSignals(True)
         saved_mode = settings.value("darkroom_cull_mode", "reject")
         idx = 1 if saved_mode == "pick" else 0
         self.combo_cull_mode.setCurrentIndex(idx)
         self.combo_cull_mode.blockSignals(False)
+
+    def _update_map_wheel_label(self, val: int):
+        desc = "细腻" if val <= 30 else ("高德原味" if val <= 60 else "极速")
+        self.lbl_map_wheel_val.setText(f"{val}% ({desc})")
+
+    def _on_map_wheel_changed(self, val: int):
+        self._update_map_wheel_label(val)
+        settings = QSettings("AnicropGeeks", "AnicropStudio")
+        settings.setValue("map_wheel_sensitivity", val)
+        win = self.window()
+        if hasattr(win, "page_album") and hasattr(win.page_album, "map_view"):
+            win.page_album.map_view.apply_wheel_sensitivity(val)
 
     def _build_sorter_tab(self) -> QWidget:
         tab = QWidget()
@@ -961,7 +1136,7 @@ class SettingsPageWidget(QWidget):
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 5.0.0"
+            APP_VERSION = "Beta 6.0.0"
         lbl_app_info = QLabel(f"Anicrop Studio ({APP_VERSION})")
         lbl_app_info.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         about_layout.addWidget(lbl_app_info)
@@ -1102,58 +1277,70 @@ class SettingsPageWidget(QWidget):
         super().showEvent(event)
         self._refresh_cache_info()
 
-    def _refresh_cache_info(self):
+    def _refresh_cache_info(self, rerun_if_busy: bool = False):
         root = get_app_cache_root()
         self.lbl_cache_path.setText(f"📁 {root}")
-        total_bytes, file_cnt = 0, 0
-        try:
-            for dirpath, _dirnames, filenames in os.walk(root):
-                for fn in filenames:
-                    fp = os.path.join(dirpath, fn)
-                    try:
-                        total_bytes += os.path.getsize(fp)
-                        file_cnt += 1
-                    except OSError:
-                        pass
-        except Exception:
-            pass
-        if total_bytes >= 1024 ** 3:
-            size_str = f"{total_bytes / 1024 ** 3:.2f} GB"
-        elif total_bytes >= 1024 ** 2:
-            size_str = f"{total_bytes / 1024 ** 2:.1f} MB"
-        else:
-            size_str = f"{total_bytes / 1024:.0f} KB"
-        self.lbl_cache_size.setText(f"当前占用: {size_str}（{file_cnt} 个缓存文件）")
+        if self._cache_info_running:
+            if rerun_if_busy:
+                self._cache_info_refresh_pending = True
+            return
 
-    def _clear_cache(self):
+        self._cache_info_running = True
+        self._cache_info_refresh_pending = False
+        self.lbl_cache_size.setText("当前占用: 正在后台统计...")
+        task = _CacheInfoTask(root)
+        task.signals.completed.connect(self._on_cache_info_ready)
+        QThreadPool.globalInstance().start(task)
+
+    @staticmethod
+    def _fmt_bytes(b: int) -> str:
+        if b >= 1024 ** 3:
+            return f"{b / 1024 ** 3:.2f} GB"
+        if b >= 1024 ** 2:
+            return f"{b / 1024 ** 2:.1f} MB"
+        return f"{b / 1024:.0f} KB"
+
+    def _on_cache_info_ready(self, stats: dict):
+        t_b, t_c = stats.get("thumbs", [0, 0])
+        a_b, a_c = stats.get("avatars", [0, 0])
+        m_b, m_c = stats.get("meta", [0, 0])
+        o_b, o_c = stats.get("other", [0, 0])
+        tot_b = t_b + a_b + m_b + o_b
+        tot_c = t_c + a_c + m_c + o_c
+        self.lbl_cache_size.setText(
+            f"总计: {self._fmt_bytes(tot_b)} ({tot_c} 文件)  |  "
+            f"缩略图: {self._fmt_bytes(t_b)} ({t_c})  ·  "
+            f"头像: {self._fmt_bytes(a_b)} ({a_c})  ·  "
+            f"元数据: {self._fmt_bytes(m_b)} ({m_c})"
+        )
+        self._cache_info_running = False
+
+        if self._cache_info_refresh_pending:
+            self._cache_info_refresh_pending = False
+            self._refresh_cache_info()
+
+    def _clear_cache(self, bucket: str = "all"):
+        from cache_layout import clear_cache_bucket
         root = get_app_cache_root()
+        name_map = {
+            "thumbs": "所有缩略图缓存 (thumbs)",
+            "avatars": "所有人脸聚类与头像缓存 (avatars)",
+            "meta": "所有 GPS / 打星 / AI 分类元数据 (meta)",
+            "all": "全部缓存目录",
+        }
         ret = QMessageBox.question(
             self, "确认清除缓存",
-            f"将删除以下目录下的全部缓存文件：\n{root}\n\n"
-            "删除后下次浏览相册需重新预热生成，不影响任何原始照片。\n\n确认清除？",
+            f"将删除以下内容（不影响任何原始照片）：\n• 范围: {name_map.get(bucket, bucket)}\n• 根目录: {root}\n\n确认清除？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No
         )
         if ret != QMessageBox.Yes:
             return
-        deleted, failed = 0, 0
-        try:
-            for child in root.iterdir():
-                try:
-                    if child.is_dir():
-                        shutil.rmtree(child, ignore_errors=False)
-                    else:
-                        child.unlink()
-                    deleted += 1
-                except Exception:
-                    failed += 1
-        except Exception as e:
-            QMessageBox.critical(self, "清除失败", f"缓存目录访问异常: {e}")
-            return
+        deleted, failed = clear_cache_bucket(root, bucket)
         if failed:
             QMessageBox.warning(self, "部分清除", f"已清除 {deleted} 项，{failed} 项被占用无法删除。")
         else:
-            QMessageBox.information(self, "清除完成", f"缓存已全部清空，共删除 {deleted} 项。")
-        self._refresh_cache_info()
+            QMessageBox.information(self, "清除完成", f"已清理 {name_map.get(bucket, bucket)}（共移除 {deleted} 项）。")
+        self._refresh_cache_info(rerun_if_busy=True)
 
     def _update_scroll_step_label(self, val: int):
         desc = "细腻" if val <= 40 else ("顺滑" if val <= 90 else "高速")
@@ -1185,17 +1372,51 @@ class SettingsPageWidget(QWidget):
         if hasattr(win, "page_darkroom"):
             win.page_darkroom.photo_viewer.update()
 
+    def _refresh_win_integration_status(self):
+        from win_integration import is_system_integrated
+        is_reg = is_system_integrated()
+        if is_reg:
+            self.lbl_win_status.setText("● 已成功集成到 Windows 系统 (右键菜单 / 开始菜单 / 默认应用就绪)")
+            self.lbl_win_status.setStyleSheet("color: #4ade80; font-weight: bold; font-size: 12px;")
+        else:
+            self.lbl_win_status.setText("○ 尚未集成到系统 (右键菜单与开始菜单快捷方式未生成)")
+            self.lbl_win_status.setStyleSheet("color: #a1a1aa; font-weight: 500; font-size: 12px;")
+
+    def _on_register_system(self):
+        from win_integration import register_system_integration
+        if register_system_integration():
+            self._refresh_win_integration_status()
+            QMessageBox.information(
+                self, "集成成功",
+                "🎉 系统集成已全部完成！\n\n"
+                "1. 现在按【Win + S】搜 Anicrop 即可秒开；\n"
+                "2. 任何文件夹或空白处右键可见「📸 在 Anicrop Studio 中打开」；\n"
+                "3. 照片/RAW 右键「打开方式」已加入 Anicrop Studio。\n\n"
+                "若要完全取代系统自带看图软件，点击旁边的「⚙️ 打开系统默认应用设置」设为默认即可！"
+            )
+        else:
+            QMessageBox.warning(self, "注册失败", "注册表写入受阻，请检查防病毒软件拦截日志。")
+
+    def _on_unregister_system(self):
+        from win_integration import unregister_system_integration
+        if unregister_system_integration():
+            self._refresh_win_integration_status()
+            QMessageBox.information(self, "清理完成", "已彻底清除所有注册表右键菜单与开始菜单快捷方式，零残留。")
+        else:
+            QMessageBox.warning(self, "清理失败", "部分注册表键值未能删除。")
+
 
 # ==============================================================================
 # 主程序窗口
 # ==============================================================================
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, initial_target: str = ""):
         super().__init__()
+        self.initial_target = initial_target
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 5.0.0"
+            APP_VERSION = "Beta 6.0.0"
         self.setWindowTitle(f"Anicrop Studio - 二次元漫展返图流极客工作台 [{APP_VERSION}]")
         self.resize(1320, 880)
         self.setMinimumSize(1024, 720)
@@ -1210,6 +1431,9 @@ class MainWindow(QMainWindow):
 
         self._init_ui()
 
+        self._clipboard_ctrl = TacticalClipboardController(self)
+        QApplication.instance().installEventFilter(self._clipboard_ctrl)
+        
     def _init_ui(self):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -1414,6 +1638,18 @@ class MainWindow(QMainWindow):
 
         self._switch_tab(0)
         self.page_darkroom.restore_session()
+
+        if self.initial_target and os.path.exists(self.initial_target):
+            QTimer.singleShot(80, lambda: self._handle_external_target(self.initial_target))
+
+    def _handle_external_target(self, target_path: str):
+        p = Path(target_path)
+        if p.is_dir():
+            self._switch_tab(0)
+            self.page_album.load_folder(str(p), record_history=True)
+        elif p.is_file():
+            self._switch_tab(0)
+            self.page_album.open_photo_direct(str(p))
 
     def start_boot_splash(self):
         """由 main.py 首次启动时调用"""

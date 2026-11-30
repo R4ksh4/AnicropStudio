@@ -144,13 +144,38 @@ def rgb255_to_bgr_linear(rgb: tuple[int, int, int]) -> np.ndarray:
     return (bgr * bgr).astype(np.float32)
 
 
+def rotate_bound(image: np.ndarray, angle_deg: float, border_val=0) -> np.ndarray:
+    """按指定角度旋转图像（正数为顺时针），自动扩展外框，绝不裁切画面边缘"""
+    if abs(angle_deg) < 0.01:
+        return image
+    h, w = image.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    # OpenCV 的正角度为逆时针，取负数使其与 Qt 顺时针一致
+    M = cv2.getRotationMatrix2D((cx, cy), -angle_deg, 1.0)
+    cos_a = np.abs(M[0, 0])
+    sin_a = np.abs(M[0, 1])
+    new_w = max(1, int(round((h * sin_a) + (w * cos_a))))
+    new_h = max(1, int(round((h * cos_a) + (w * sin_a))))
+    M[0, 2] += (new_w / 2.0) - cx
+    M[1, 2] += (new_h / 2.0) - cy
+    return cv2.warpAffine(
+        image,
+        M,
+        (new_w, new_h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=border_val,
+    )
+
+
 @dataclass
 class MergeParams:
     pos_x: float = 0.50
     pos_y: float = 0.69
     scale: float = 0.62
+    rotation_deg: float = 0.0            # 角色旋转角度 (-180° ~ +180°)
 
-    light_dir_mode: str = "自动识别"  # 自动识别 | 自定义 | 绑定光效
+    light_dir_mode: str = "自动识别"     # 自动识别 | 自定义 | 绑定光效
     azimuth_deg: float = -60.0
     elevation_deg: float = 35.0
     auto_light_color: bool = True
@@ -163,8 +188,8 @@ class MergeParams:
     light_fx_enabled: bool = False
     light_fx_type: str = "丁达尔光"       # 丁达尔光 | 聚光灯 | 光晕
     light_fx_layer: str = "置于人物前方"  # 置于人物前方 | 置于人物后方 | 人后体积逆光
-    fx_edge_spill: float = 0.45          # 光束漫过人体强度 (上下关系+迎光面穿透)
-    fx_occlusion_strength: float = 0.72  # 光束被人体截断强度 (下游体积暗影)
+    fx_edge_spill: float = 0.45          # 光束漫过人体强度
+    fx_occlusion_strength: float = 0.72  # 光束被人体截断强度
     fx_pos_x: float = 0.0
     fx_pos_y: float = 0.0
     fx_aim_deg: float = 40.0
@@ -194,12 +219,12 @@ class MergeParams:
     halo_outer_rgb: tuple[int, int, int] = (255, 110, 185)
     flare_strength: float = 0.60
     flare_size: float = 0.75
-    flare_shape: str = "六边形光圈"  # 圆形散景 | 六边形光圈 | 八边形光圈 | 星芒十字
+    flare_shape: str = "六边形光圈"
     flare_color_rgb: tuple[int, int, int] = (255, 215, 145)
     flare_angle: float = 40.0
 
-    sensor_type: str = "半画幅 (APS-C)"  # 全画幅 | 半画幅 (APS-C) | 手机
-    aperture_strength: float = 0.30     # 0.0=原片光圈 ~ 1.0=f0.33
+    sensor_type: str = "半画幅 (APS-C)"
+    aperture_strength: float = 0.30
     edge_feather: float = 1.5
     rim_strength: float = 0.90
     light_wrap_strength: float = 0.55
@@ -217,17 +242,16 @@ class MergeParams:
     occlusion_enabled: bool = False
     occlusion_bias: float = 0.025
 
-    # --- 场照模式 / 真人物理边缘与画笔扩展 ---
-    work_mode: str = "anime"          # anime | cosplay
-    edge_mode: str = "anime"          # anime | real
-    shadow_mode: str = "anime"        # anime | real
-    edge_choke: float = 0.0           # -3.0 ~ +3.0 px
-    rim_texture_weight: float = 0.65  # 0.0 ~ 1.0
-    rim_falloff: float = 0.50         # 0.0 ~ 1.0
-    hair_transmission: float = 0.55   # 0.0 ~ 1.0
-    normal_detail_mix: float = 0.55   # 0.0 ~ 1.0
-    dof_tolerance: float = 0.06       # 0.0 ~ 0.35 焦平面清晰带厚度
-    is_same_bg_aligned: bool = False  # 自动识别同图1:1重合
+    work_mode: str = "anime"
+    edge_mode: str = "anime"
+    shadow_mode: str = "anime"
+    edge_choke: float = 0.0
+    rim_texture_weight: float = 0.65
+    rim_falloff: float = 0.50
+    hair_transmission: float = 0.55
+    normal_detail_mix: float = 0.55
+    dof_tolerance: float = 0.06
+    is_same_bg_aligned: bool = False
 
 
 class PhotoMergePipeline:
@@ -304,7 +328,7 @@ class PhotoMergePipeline:
         self.reset_fade_mask()
 
     def auto_extract_character_from_bg(self) -> None:
-        """场照单图直通：复用 MODNet 底层模型全图抠人（绕开旧版左边 22% 截断逻辑）+ 导向滤波锁边"""
+        """场照单图直通：复用 MODNet 底层模型全图抠人 + 导向滤波锁边"""
         if self.bg_full_u8 is None:
             raise RuntimeError("请先加载底图")
         from portrait_matting import PortraitMatting
@@ -334,11 +358,6 @@ class PhotoMergePipeline:
         self.reset_fade_mask()
 
     def detect_same_bg_alignment(self) -> tuple[bool, float, float, float]:
-        """
-        检测前景图是否从当前底图原位抠出：
-        - 命中同一张原图：返回 (True, 0.5, 0.5, 1.0) 实现 1:1 绝对重合；
-        - 未命中（换背景 / 没识别到同一人）：返回 (False, 0.5, 0.58, 0.68) 默认放到中间。
-        """
         if self.bg_proxy_u8 is None or self.char_full_bgra is None:
             return False, 0.50, 0.62, 0.62
 
@@ -472,7 +491,6 @@ class PhotoMergePipeline:
         yy, xx = np.ogrid[y1:y2, x1:x2]
         norm_dist = np.clip(np.hypot(xx - cx, yy - cy) / float(r), 0.0, 1.0)
 
-        # 硬度控制：0%=平滑余弦渐变软边；100%=锐利硬圆盘
         h_clamped = float(np.clip(hardness, 0.0, 0.99))
         t = np.clip((norm_dist - h_clamped * 0.95) / max(1e-4, 1.0 - h_clamped * 0.95), 0.0, 1.0)
         brush = (0.5 + 0.5 * np.cos(t * np.pi)) ** 1.4
@@ -506,6 +524,10 @@ class PhotoMergePipeline:
         target_w = max(16, int(round(ch_orig_w * (target_h / float(ch_orig_h)))))
 
         char_resized = cv2.resize(self.char_full_bgra, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        if abs(params.rotation_deg) > 0.01:
+            char_resized = rotate_bound(char_resized, params.rotation_deg, border_val=(0, 0, 0, 0))
+            target_h, target_w = char_resized.shape[:2]
+
         cx, cy = int(round(params.pos_x * w_bg)), int(round(params.pos_y * h_bg))
         x1, y1 = cx - target_w // 2, cy - target_h // 2
         x2, y2 = x1 + target_w, y1 + target_h
@@ -557,10 +579,37 @@ class PhotoMergePipeline:
         target_w = max(16, int(round(ch_orig_w * (target_h / float(ch_orig_h)))))
 
         char_resized = cv2.resize(self.char_full_bgra, (target_w, target_h), interpolation=interp_flag)
+
+        fade_snap = self.char_fade_mask.copy() if self.char_fade_mask is not None else None
+        if fade_snap is not None and np.any(fade_snap > 0.005):
+            fade_full = cv2.resize(fade_snap, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            ch_a = char_resized[:, :, 3].astype(np.float32) / 255.0
+            ch_rgb = char_resized[:, :, :3].astype(np.float32) / 255.0
+            ch_a = np.clip(ch_a * (1.0 - fade_full), 0.0, 1.0)
+            ch_blur = cv2.GaussianBlur(ch_rgb, (0, 0), sigmaX=max(1.5, target_w * 0.006))
+            fw = np.clip(fade_full * 1.2, 0.0, 1.0)[:, :, None]
+            ch_rgb = ch_rgb * (1.0 - fw) + ch_blur * fw
+            char_resized = np.concatenate([
+                np.clip(ch_rgb * 255.0, 0, 255).astype(np.uint8),
+                np.clip(ch_a * 255.0, 0, 255).astype(np.uint8)[:, :, None]
+            ], axis=2)
+
+        rim_erase_map = None
+        if self.char_rim_erase_mask is not None and np.any(self.char_rim_erase_mask > 0.005):
+            rim_erase_map = cv2.resize(self.char_rim_erase_mask, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+
+        orig_unrot_w, orig_unrot_h = target_w, target_h
+
+        # 核心：旋转角色图像与笔刷抹除蒙版
+        if abs(params.rotation_deg) > 0.01:
+            char_resized = rotate_bound(char_resized, params.rotation_deg, border_val=(0, 0, 0, 0))
+            if rim_erase_map is not None:
+                rim_erase_map = rotate_bound(rim_erase_map, params.rotation_deg, border_val=0.0)
+            target_h, target_w = char_resized.shape[:2]
+
         char_srgb = char_resized[:, :, :3].astype(np.float32) / 255.0
         char_alpha = char_resized[:, :, 3].astype(np.float32) / 255.0
 
-        # 同图 1:1 自溶不擦掉触边肢体；仅异图拼贴时对触边硬截面做淡出
         if not params.is_same_bg_aligned:
             border_fade = max(12, int(round(min(target_w, target_h) * 0.045)))
             if border_fade < target_w // 2 and border_fade < target_h // 2:
@@ -571,7 +620,6 @@ class PhotoMergePipeline:
                 if np.any(char_alpha[0, :] > 0.05):
                     char_alpha[:border_fade, :] *= np.linspace(0.0, 1.0, border_fade, dtype=np.float32)[:, None]
 
-        # 边缘微收/外扩 (Edge Choke: 专治抠图残留白边/黑边)
         if abs(params.edge_choke) > 0.1:
             choke_px = int(round(abs(params.edge_choke) * (h_bg / 1600.0)))
             if choke_px >= 1:
@@ -590,18 +638,6 @@ class PhotoMergePipeline:
                 a_pad = cv2.copyMakeBorder(char_alpha, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0.0)
                 a_blur = cv2.GaussianBlur(a_pad, (k, k), sigmaX=max(0.4, f_px * 0.5))[pad:-pad, pad:-pad]
                 char_alpha = np.minimum(char_alpha, a_blur)
-
-        fade_snap = self.char_fade_mask.copy() if self.char_fade_mask is not None else None
-        if fade_snap is not None and np.any(fade_snap > 0.005):
-            fade_full = cv2.resize(fade_snap, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-            char_alpha = np.clip(char_alpha * (1.0 - fade_full), 0.0, 1.0)
-            char_blur = cv2.GaussianBlur(char_srgb, (0, 0), sigmaX=max(1.5, target_w * 0.006))
-            fw = np.clip(fade_full * 1.2, 0.0, 1.0)[:, :, None]
-            char_srgb = char_srgb * (1.0 - fw) + char_blur * fw
-
-        rim_erase_map = None
-        if self.char_rim_erase_mask is not None and np.any(self.char_rim_erase_mask > 0.005):
-            rim_erase_map = cv2.resize(self.char_rim_erase_mask, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
         cx, cy = int(round(params.pos_x * w_bg)), int(round(params.pos_y * h_bg))
         x1, y1 = cx - target_w // 2, cy - target_h // 2
@@ -743,13 +779,21 @@ class PhotoMergePipeline:
             fn = self._get_char_face_norm()
             if fn is not None:
                 fn_x, fn_y, fn_w, fn_h = fn
-                fc_x = x1 + (fn_x + fn_w / 2.0) * target_w
-                fc_y = y1 + (fn_y + fn_h / 2.0) * target_h
-                fr_w = max(10, int(round(fn_w * target_w * 0.65)))
-                fr_h = max(12, int(round(fn_h * target_h * 0.75)))
+                fx_local = (fn_x + fn_w / 2.0 - 0.5) * orig_unrot_w
+                fy_local = (fn_y + fn_h / 2.0 - 0.5) * orig_unrot_h
+                if abs(params.rotation_deg) > 0.01:
+                    rad = math.radians(params.rotation_deg)
+                    cos_r, sin_r = math.cos(rad), math.sin(rad)
+                    fc_x = cx + (fx_local * cos_r - fy_local * sin_r)
+                    fc_y = cy + (fx_local * sin_r + fy_local * cos_r)
+                else:
+                    fc_x = cx + fx_local
+                    fc_y = cy + fy_local
+                fr_w = max(10, int(round(fn_w * orig_unrot_w * 0.65)))
+                fr_h = max(12, int(round(fn_h * orig_unrot_h * 0.75)))
                 if 0 <= fc_x < w_bg and 0 <= fc_y < h_bg:
                     fm = np.zeros((h_bg, w_bg), dtype=np.float32)
-                    cv2.ellipse(fm, (int(round(fc_x)), int(round(fc_y))), (fr_w, fr_h), 0, 0, 360, 1.0, -1)
+                    cv2.ellipse(fm, (int(round(fc_x)), int(round(fc_y))), (fr_w, fr_h), params.rotation_deg, 0, 360, 1.0, -1)
                     k_f = max(15, int(round(max(fr_w, fr_h) * 0.65)) | 1)
                     face_mask = cv2.GaussianBlur(fm, (k_f, k_f), 0)
 
@@ -813,7 +857,6 @@ class PhotoMergePipeline:
                 )
             return target_linear
 
-        # 光晕属于相机镜头镜片级光学现象，不在人身后被身体挖空，始终在最前端完整渲染
         is_lens_level_fx = (params.light_fx_type == "光晕")
         fx_behind = (
             params.light_fx_enabled

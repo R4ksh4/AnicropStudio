@@ -6,13 +6,11 @@ import os
 for p in sys.path:
     nv_dir = os.path.join(p, "nvidia")
     if os.path.isdir(nv_dir):
-        for sub in os.listdir(nv_dir):
-            bin_dir = os.path.join(nv_dir, sub, "bin")
-            if os.path.isdir(bin_dir):
-                # 核心杀招：cuDNN 9 内部子引擎动态加载硬性依赖系统 PATH
-                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+        for root, _dirs, files in os.walk(nv_dir):
+            if any(f.lower().endswith(".dll") for f in files):
+                os.environ["PATH"] = root + os.pathsep + os.environ.get("PATH", "")
                 try:
-                    os.add_dll_directory(bin_dir)
+                    os.add_dll_directory(root)
                 except Exception:
                     pass
 
@@ -20,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QSettings
 
 # 唯一全局版本号入口：以后发版只改这一行
-APP_VERSION = "Beta 5.0.0"
+APP_VERSION = "Beta 6.0.0"
 
 
 def handle_exception(exc_type, exc_value, exc_traceback):
@@ -88,8 +86,15 @@ def main():
     dark_palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
     app.setPalette(dark_palette)
 
+    # 捕获外部传入的打开目标路径 (双击文件/右键打开方式)
+    target_arg = ""
+    if len(sys.argv) > 1:
+        raw_arg = sys.argv[1].strip().strip('"')
+        if os.path.exists(raw_arg):
+            target_arg = os.path.abspath(raw_arg)
+
     from ui import MainWindow
-    window = MainWindow()
+    window = MainWindow(initial_target=target_arg)
     if icon_path.exists():
         window.setWindowIcon(app_icon)
     window.show()

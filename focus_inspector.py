@@ -17,6 +17,12 @@ class FocusInspector:
         if cls._det_session is None:
             import onnxruntime as ort
 
+            if hasattr(ort, "preload_dlls"):
+                try:
+                    ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
+                except Exception:
+                    pass
+
             base_dir = Path(__file__).resolve().parent
             assets_dir = base_dir / "assets"
             assets_dir.mkdir(parents=True, exist_ok=True)

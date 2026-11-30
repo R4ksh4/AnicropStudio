@@ -361,6 +361,7 @@ class CanvasView(QGraphicsView):
     characterMoved = Signal(float, float)
     characterDragFinished = Signal()
     characterScaled = Signal(float)
+    characterRotated = Signal(float)
     brushPainted = Signal(float, float, float, float, float, bool, float, float, str)
     brushFinished = Signal()
     filesDropped = Signal(list)
@@ -387,12 +388,13 @@ class CanvasView(QGraphicsView):
         self._pos_y = 0.69
         self._scale = 0.62
         self._char_aspect = 1.0
+        self._rotation_deg = 0.0
 
         self.tool_mode = "move"
         self.brush_radius_norm = 0.055
         self.brush_hardness = 0.50
         self.brush_opacity = 0.65
-        self.brush_mode = "blur"  # blur | sharp | rim_erase
+        self.brush_mode = "blur"
         self._mouse_vp = QPointF(-100, -100)
 
         self._dragging_char = False
@@ -421,19 +423,39 @@ class CanvasView(QGraphicsView):
         if self._canon_w > 1:
             self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
-    def sync_char_transform(self, pos_x: float, pos_y: float, scale: float, char_aspect: float) -> None:
+    def sync_char_transform(
+        self,
+        pos_x: float,
+        pos_y: float,
+        scale: float,
+        char_aspect: float,
+        rotation_deg: float = 0.0,
+    ) -> None:
         self._pos_x = pos_x
         self._pos_y = pos_y
         self._scale = scale
         self._char_aspect = char_aspect
+        self._rotation_deg = rotation_deg
 
     def _scene_to_char_uv(self, scene_pt: QPointF) -> tuple[float, float]:
         target_h = self._canon_h * self._scale
         target_w = target_h * self._char_aspect
         cx, cy = self._pos_x * self._canon_w, self._pos_y * self._canon_h
+
+        if abs(self._rotation_deg) > 0.01:
+            rad = math.radians(-self._rotation_deg)
+            cos_a = math.cos(rad)
+            sin_a = math.sin(rad)
+            dx = scene_pt.x() - cx
+            dy = scene_pt.y() - cy
+            rx = cx + (dx * cos_a - dy * sin_a)
+            ry = cy + (dx * sin_a + dy * cos_a)
+        else:
+            rx, ry = scene_pt.x(), scene_pt.y()
+
         x1, y1 = cx - target_w / 2.0, cy - target_h / 2.0
-        u = (scene_pt.x() - x1) / max(1.0, target_w)
-        v = (scene_pt.y() - y1) / max(1.0, target_h)
+        u = (rx - x1) / max(1.0, target_w)
+        v = (ry - y1) / max(1.0, target_h)
         return u, v
 
     def _scene_to_bg_uv(self, scene_pt: QPointF) -> tuple[float, float]:
@@ -521,9 +543,20 @@ class CanvasView(QGraphicsView):
             target_h = self._canon_h * self._scale
             target_w = target_h * self._char_aspect
             cx, cy = self._pos_x * self._canon_w, self._pos_y * self._canon_h
-            box = QRectF(cx - target_w / 2.0, cy - target_h / 2.0, target_w, target_h)
-            painter.setPen(QPen(QColor("#38bdf8"), max(2.0, 2.0 / max(0.1, self.transform().m11())), Qt.PenStyle.DashLine))
+            painter.save()
+            painter.translate(cx, cy)
+            if abs(self._rotation_deg) > 0.01:
+                painter.rotate(self._rotation_deg)
+            box = QRectF(-target_w / 2.0, -target_h / 2.0, target_w, target_h)
+            painter.setPen(
+                QPen(
+                    QColor("#38bdf8"),
+                    max(2.0, 2.0 / max(0.1, self.transform().m11())),
+                    Qt.PenStyle.DashLine,
+                )
+            )
             painter.drawRect(box)
+            painter.restore()
 
         if self.tool_mode == "brush" and self._mouse_vp.x() >= 0:
             painter.resetTransform()
@@ -542,23 +575,42 @@ class CanvasView(QGraphicsView):
             painter.setBrush(QColor(col.red(), col.green(), col.blue(), int(20 + self.brush_opacity * 35)))
             painter.drawEllipse(self._mouse_vp, r_vp, r_vp)
 
-            # 内圈虚线指示当前画笔硬度范围
             r_hard = max(1.5, r_vp * self.brush_hardness)
             painter.setPen(QPen(QColor(255, 255, 255, 160), 1.0, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(self._mouse_vp, r_hard, r_hard)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
-        delta = event.angleDelta().y()
+        # Windows 在按住 Alt/Shift 滚轮时，会将 delta 强制偏转到 x 轴，必须两轴通吃
+        delta = event.angleDelta().y() or event.angleDelta().x()
         if delta == 0:
             return
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+
+        mods = event.modifiers()
+        is_ctrl = bool(mods & (Qt.KeyboardModifier.ControlModifier | Qt.ControlModifier))
+        is_alt = bool(mods & (Qt.KeyboardModifier.AltModifier | Qt.AltModifier))
+        is_shift = bool(mods & (Qt.KeyboardModifier.ShiftModifier | Qt.ShiftModifier))
+
+        if is_alt or is_shift:
+            # Alt + 滚轮 或 Shift + 滚轮: 旋转角色 (默认单格 2°，加按 Ctrl 则 5° 大幅转)
+            step_deg = 5.0 if is_ctrl else 2.0
+            step = step_deg if delta > 0 else -step_deg
+            new_rot = (self._rotation_deg + step + 180.0) % 360.0 - 180.0
+            self._rotation_deg = new_rot
+            self.characterRotated.emit(self._rotation_deg)
+            self.viewport().update()
+            event.accept()
+        elif is_ctrl:
+            # Ctrl + 滚轮: 缩放角色大小
             step = 0.03 if delta > 0 else -0.03
-            self._scale = max(0.10, min(1.50, self._scale + step))
+            self._scale = max(0.10, min(2.50, self._scale + step))
             self.characterScaled.emit(self._scale)
+            event.accept()
         else:
+            # 普通滚轮: 画布平移缩放
             factor = 1.15 if delta > 0 else 1.0 / 1.15
             self.scale(factor, factor)
+            event.accept()
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -624,7 +676,6 @@ class CompactSlider(QWidget):
         else:
             self._val_lbl.setText(f"{val:.2f}{self._suffix}")
 
-    
     def value(self) -> float:
         return self._slider.value() / self._scale
 
@@ -675,7 +726,6 @@ class PhotoMergePageWidget(QWidget):
         self._apply_work_mode_defaults(self.work_mode, render=False)
         if self.work_mode == "anime":
             self._try_load_samples()
-        
 
     def _init_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -716,7 +766,7 @@ class PhotoMergePageWidget(QWidget):
         """)
         self.btn_back.clicked.connect(self.sig_back_requested.emit)
         tb_l.addWidget(self.btn_back)
-    
+
         self.btn_work_mode = QPushButton("📸 场照溶图模式" if self.work_mode == "cosplay" else "🌌 二次元溶图模式")
         self.btn_work_mode.setToolTip("点击在「二次元溶图」与「场照光学溶图」之间切换默认参数策略")
         self.btn_work_mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -749,12 +799,12 @@ class PhotoMergePageWidget(QWidget):
         self.canvas.characterMoved.connect(self._on_canvas_move)
         self.canvas.characterDragFinished.connect(lambda: self._hq_timer.start())
         self.canvas.characterScaled.connect(self._on_canvas_scale)
+        self.canvas.characterRotated.connect(self._on_canvas_rotate)
         self.canvas.brushPainted.connect(self._on_brush_paint)
         self.canvas.brushFinished.connect(lambda: self._hq_timer.start())
         self.canvas.filesDropped.connect(self._on_files_dropped)
         left_layout.addWidget(self.canvas, stretch=1)
 
-        # 画笔专属悬浮设置条（选中 [B] 画笔时自动在 Dock 上方弹出）
         self.brush_dock = AppleGlassDock(self.canvas)
         self.brush_dock.setVisible(False)
         bd_l = QHBoxLayout(self.brush_dock)
@@ -956,6 +1006,18 @@ class PhotoMergePageWidget(QWidget):
         c2.addWidget(t2)
 
         self.sl_scale = CompactSlider("角色大小", 0.10, 2.50, self.params.scale, 0.01)
+
+        # 核心：角色旋转滑块 + 一键回正按钮
+        rot_row = QHBoxLayout()
+        rot_row.setSpacing(6)
+        self.sl_rot = CompactSlider("角色旋转", -180.0, 180.0, self.params.rotation_deg, 1.0, "°")
+        self.btn_reset_rot = QPushButton("回正")
+        self.btn_reset_rot.setFixedSize(48, 24)
+        self.btn_reset_rot.setToolTip("将角色旋转角度快速重置为 0°")
+        self.btn_reset_rot.clicked.connect(self._reset_rotation)
+        rot_row.addWidget(self.sl_rot, stretch=1)
+        rot_row.addWidget(self.btn_reset_rot, alignment=Qt.AlignmentFlag.AlignBottom)
+
         self.sl_bg_ev = CompactSlider("背景曝光", -2.50, 2.50, self.params.bg_exposure, 0.05, formatter=lambda v: f"{v:+.2f} EV")
         self.sl_ch_ev = CompactSlider("角色曝光", -2.50, 2.50, self.params.char_exposure, 0.05, formatter=lambda v: f"{v:+.2f} EV")
         sensor_row = QHBoxLayout()
@@ -1002,8 +1064,9 @@ class PhotoMergePageWidget(QWidget):
         self.sl_tone = CompactSlider("环境光色融合", 0.0, 1.20, self.params.brightness_match, 0.02)
         self.sl_shadow = CompactSlider("地面阴影浓度", 0.0, 1.50, self.params.shadow_opacity, 0.02)
 
+        c2.addWidget(self.sl_scale)
+        c2.addLayout(rot_row)
         for s in (
-            self.sl_scale,
             self.sl_bg_ev,
             self.sl_ch_ev,
             self.sl_bokeh,
@@ -1020,7 +1083,9 @@ class PhotoMergePageWidget(QWidget):
             s.sliderReleased.connect(lambda: self._hq_timer.start())
             c2.addWidget(s)
 
-        # 真人物理边缘细调子组（切回二次元边缘时自动折叠）
+        self.sl_rot.valueChanged.connect(self._on_slider_moving)
+        self.sl_rot.sliderReleased.connect(lambda: self._hq_timer.start())
+
         self.real_edge_box = QWidget()
         re_l = QVBoxLayout(self.real_edge_box)
         re_l.setContentsMargins(0, 2, 0, 0)
@@ -1036,7 +1101,7 @@ class PhotoMergePageWidget(QWidget):
         c2.addWidget(self.real_edge_box)
         rl.addWidget(card_merge)
 
-        # 卡片 3: 3 种独立模拟光效 (各自独立参数面板)
+        # 卡片 3: 3 种独立模拟光效
         card_fx = QFrame()
         card_fx.setObjectName("Card")
         cfx = QVBoxLayout(card_fx)
@@ -1061,7 +1126,6 @@ class PhotoMergePageWidget(QWidget):
         self.cb_face_protect.setToolTip("保护面部五官：物理驱散人脸上的灰尘杂质，并柔化减弱面部强光晕")
         self.cb_face_protect.toggled.connect(lambda: self._enqueue_render("proxy"))
         fx_top.addWidget(self.cb_face_protect)
-
         cfx.addLayout(fx_top)
 
         fx_layer_row = QHBoxLayout()
@@ -1094,7 +1158,7 @@ class PhotoMergePageWidget(QWidget):
 
         self.fx_stack = QStackedWidget()
 
-        # Page 0: 丁达尔光专属参数
+        # Page 0: 丁达尔光
         p_tyn = QWidget()
         l_tyn = QVBoxLayout(p_tyn)
         l_tyn.setContentsMargins(0, 0, 0, 0)
@@ -1110,7 +1174,7 @@ class PhotoMergePageWidget(QWidget):
         l_tyn.addStretch()
         self.fx_stack.addWidget(p_tyn)
 
-        # Page 1: 聚光灯专属参数
+        # Page 1: 聚光灯
         p_spot = QWidget()
         l_spot = QVBoxLayout(p_spot)
         l_spot.setContentsMargins(0, 0, 0, 0)
@@ -1127,7 +1191,7 @@ class PhotoMergePageWidget(QWidget):
         l_spot.addStretch()
         self.fx_stack.addWidget(p_spot)
 
-        # Page 2: 光晕与太阳光斑专属参数
+        # Page 2: 光晕与太阳光斑
         p_halo = QWidget()
         l_halo = QVBoxLayout(p_halo)
         l_halo.setContentsMargins(0, 0, 0, 0)
@@ -1208,7 +1272,7 @@ class PhotoMergePageWidget(QWidget):
 
         rl.addStretch()
 
-        hint = QLabel("操作：V移动(左键拖角色) / B模糊笔刷 | Ctrl+滚轮缩角色 | 滚轮缩画布 | 空格对比")
+        hint = QLabel("操作：V移动(左键拖角色) / B模糊笔刷 | Ctrl+滚轮缩放 | Alt+滚轮旋转 | 滚轮缩画布 | 空格对比")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #71717a; font-size: 11px;")
         rl.addWidget(hint)
@@ -1217,7 +1281,6 @@ class PhotoMergePageWidget(QWidget):
         splitter.addWidget(scroll)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
-
 
         self._update_mode_buttons()
         self._set_tool_mode("move")
@@ -1369,8 +1432,8 @@ class PhotoMergePageWidget(QWidget):
         self.combo_edge_mode.blockSignals(True)
         self.combo_shadow_mode.blockSignals(True)
         if mode == "cosplay":
-            self.combo_edge_mode.setCurrentIndex(0)    # real
-            self.combo_shadow_mode.setCurrentIndex(0)  # real
+            self.combo_edge_mode.setCurrentIndex(0)
+            self.combo_shadow_mode.setCurrentIndex(0)
             self.sl_rim.set_value(0.65)
             self.sl_light_wrap.set_value(0.35)
             self.sl_25d.set_value(0.32)
@@ -1380,12 +1443,12 @@ class PhotoMergePageWidget(QWidget):
             self.sl_dof_tol.set_value(0.08)
             self.real_edge_box.setVisible(True)
             self.combo_fx_layer.blockSignals(True)
-            self.combo_fx_layer.setCurrentIndex(0)  # 人后体积逆光
+            self.combo_fx_layer.setCurrentIndex(0)
             self.combo_fx_layer.blockSignals(False)
             self.sl_fx_spill.setVisible(True)
         else:
-            self.combo_edge_mode.setCurrentIndex(1)    # anime
-            self.combo_shadow_mode.setCurrentIndex(1)  # anime
+            self.combo_edge_mode.setCurrentIndex(1)
+            self.combo_shadow_mode.setCurrentIndex(1)
             self.sl_rim.set_value(0.90)
             self.sl_light_wrap.set_value(0.55)
             self.sl_25d.set_value(0.45)
@@ -1395,7 +1458,7 @@ class PhotoMergePageWidget(QWidget):
             self.sl_dof_tol.set_value(0.06)
             self.real_edge_box.setVisible(False)
             self.combo_fx_layer.blockSignals(True)
-            self.combo_fx_layer.setCurrentIndex(2)  # 置于人物前方
+            self.combo_fx_layer.setCurrentIndex(2)
             self.combo_fx_layer.blockSignals(False)
             self.sl_fx_spill.setVisible(False)
         self.combo_edge_mode.blockSignals(False)
@@ -1468,7 +1531,6 @@ class PhotoMergePageWidget(QWidget):
             self._enqueue_render("proxy")
 
     def load_cosplay_photo(self, path: str) -> None:
-        """供外部一键送入场照原片：载入底图 -> 自动抠人 -> 1:1 绝对重合"""
         if not path or not os.path.exists(path):
             return
         self._apply_work_mode_defaults("cosplay", render=False)
@@ -1479,7 +1541,9 @@ class PhotoMergePageWidget(QWidget):
             self.pipeline.auto_extract_character_from_bg()
             self.params.is_same_bg_aligned = True
             self.params.pos_x, self.params.pos_y = 0.50, 0.50
+            self.params.rotation_deg = 0.0
             self.sl_scale.set_value(1.00, emit=False)
+            self.sl_rot.set_value(0.0, emit=False)
         finally:
             QApplication.restoreOverrideCursor()
         self._first_view = True
@@ -1494,7 +1558,9 @@ class PhotoMergePageWidget(QWidget):
             self.pipeline.auto_extract_character_from_bg()
             self.params.is_same_bg_aligned = True
             self.params.pos_x, self.params.pos_y = 0.50, 0.50
+            self.params.rotation_deg = 0.0
             self.sl_scale.set_value(1.00, emit=False)
+            self.sl_rot.set_value(0.0, emit=False)
         finally:
             QApplication.restoreOverrideCursor()
         self._enqueue_render("proxy")
@@ -1574,15 +1640,25 @@ class PhotoMergePageWidget(QWidget):
         self.pipeline.reset_fade_mask()
         self._enqueue_render("proxy")
 
+    def _reset_rotation(self) -> None:
+        self.params.rotation_deg = 0.0
+        self.sl_rot.set_value(0.0, emit=False)
+        self.canvas._rotation_deg = 0.0
+        self.canvas.viewport().update()
+        self._trigger_fast_throttled()
+        self._hq_timer.start()
+
     def _reset_params(self) -> None:
         d = MergeParams()
         self.params.pos_x, self.params.pos_y = d.pos_x, d.pos_y
+        self.params.rotation_deg = d.rotation_deg
         self.params.custom_light_color_rgb = d.custom_light_color_rgb
         self.params.halo_inner_rgb = d.halo_inner_rgb
         self.params.halo_outer_rgb = d.halo_outer_rgb
         self.params.flare_color_rgb = d.flare_color_rgb
 
         self.sl_scale.set_value(d.scale)
+        self.sl_rot.set_value(d.rotation_deg)
         self.sl_bg_ev.set_value(d.bg_exposure)
         self.sl_ch_ev.set_value(d.char_exposure)
         self.sl_bokeh.set_value(d.aperture_strength)
@@ -1596,9 +1672,6 @@ class PhotoMergePageWidget(QWidget):
         self.sl_shadow.set_value(d.shadow_opacity)
         self.sl_occ_bias.set_value(d.occlusion_bias)
 
-
-
-        
         self.cb_fx_enable.setChecked(d.light_fx_enabled)
         self.cb_face_protect.setChecked(d.face_protect_enabled)
         self.sl_fx_x.set_value(d.fx_pos_x)
@@ -1657,6 +1730,12 @@ class PhotoMergePageWidget(QWidget):
         self._trigger_fast_throttled()
         self._hq_timer.start()
 
+    def _on_canvas_rotate(self, deg: float) -> None:
+        self.params.rotation_deg = deg
+        self.sl_rot.set_value(deg, emit=False)
+        self._trigger_fast_throttled()
+        self._hq_timer.start()
+
     def _on_brush_paint(
         self,
         u: float,
@@ -1712,6 +1791,7 @@ class PhotoMergePageWidget(QWidget):
             pos_x=self.params.pos_x,
             pos_y=self.params.pos_y,
             scale=self.sl_scale.value(),
+            rotation_deg=self.sl_rot.value(),
             light_dir_mode=self.combo_light_mode.currentText(),
             azimuth_deg=self.params.azimuth_deg,
             elevation_deg=35.0,
@@ -1808,7 +1888,13 @@ class PhotoMergePageWidget(QWidget):
             self._set_swatch(self.btn_light_color, auto_rgb)
 
         ch_h, ch_w = self.pipeline.char_full_bgra.shape[:2]
-        self.canvas.sync_char_transform(self.params.pos_x, self.params.pos_y, self.params.scale, ch_w / float(ch_h))
+        self.canvas.sync_char_transform(
+            self.params.pos_x,
+            self.params.pos_y,
+            self.params.scale,
+            ch_w / float(ch_h),
+            self.params.rotation_deg,
+        )
         self.canvas.set_image(out_u8, reset_view=self._first_view)
         self._first_view = False
 

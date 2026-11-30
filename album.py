@@ -1,4 +1,15 @@
 from sony_af import extract_sony_af_points, _sony_af_core, _sony_af_from_jpeg_bytes
+from map_view import MapGalleryWidget, load_cached_locations
+from photo_classifier import ClassifyWorker, load_class_cache
+from face_cluster import (
+    FaceClusterWorker, MIN_CHARACTER_PHOTO_COUNT, get_photo_group_key,
+    load_face_cache, save_face_cache,
+)
+from character_ui import (
+    CharacterGridWidget, CharacterMultiPickerDialog, CharacterPickerDialog,
+    delete_characters, merge_characters, reassign_photos_to_character
+)
+
 from nikon_af import _nikon_af_core
 from raw_fusion import (
     is_rawpy_available, is_low_res_raw_preview, 
@@ -17,6 +28,7 @@ import re
 from collections import OrderedDict
 import time
 import shutil
+from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
@@ -31,6 +43,9 @@ from PySide6.QtCore import (
 )
 from focus_inspector import FocusInspector
 from rating_writer import write_photo_rating, _minimal_packet
+from burst_grouper import group_burst_photos, BurstFlyoutOverlay
+from timeline_view import TimelineCoverFlowWidget
+from cache_layout import get_meta_dir, get_thumbs_dir, migrate_legacy_cache
 from sony_af import extract_sony_af_points, _sony_af_core, _sony_af_from_jpeg_bytes
 from PySide6.QtGui import (
     QPainter, QColor, QFont, QPen, QBrush, QPixmap, 
@@ -1600,7 +1615,7 @@ class ThumbnailTask(QRunnable):
             mtime = os.path.getmtime(self.file_path)
             hash_str = f"{self.file_path}_{mtime}"
             cache_key = hashlib.md5(hash_str.encode("utf-8")).hexdigest()
-            cache_file = self.target_cache_dir / f"{cache_key}.jpg"
+            cache_file = get_thumbs_dir(self.target_cache_dir) / f"{cache_key}.jpg"
 
             # 1. 命中磁盘缩略图缓存：直接秒读小图，星级若已缓存则彻底零触碰原始大图
             if cache_file.exists():
@@ -1681,6 +1696,81 @@ class ThumbnailTask(QRunnable):
         finally:
             self._safe_emit(self.signals.task_done, self.file_path)
 
+class FolderCoverTask(QRunnable):
+    """后台极速抽取子文件夹【日期最早的第 1 张】作为封面（迁移缓存也在后台跑，绝不卡主线程）"""
+
+    def __init__(self, folder_path: str, folder_cache_dir: Path, target_size: int = 512):
+        super().__init__()
+        self.folder_path = folder_path
+        self.folder_cache_dir = folder_cache_dir
+        self.target_size = target_size
+        self.signals = ThumbnailSignals()
+
+    def _safe_emit(self, sig, *args):
+        try:
+            if hasattr(self, "signals") and self.signals is not None:
+                sig.emit(*args)
+        except Exception:
+            pass
+
+    def run(self):
+        try:
+            migrate_legacy_cache(self.folder_cache_dir)
+            thumbs_dir = get_thumbs_dir(self.folder_cache_dir)
+
+            p_dir = Path(self.folder_path)
+            all_exts = VALID_IMAGE_EXTS | RAW_IMAGE_EXTS
+
+            # 只 stat 1 层挑日期最早的那一张（大概率不是社死集邮照）
+            earliest_fp = None
+            earliest_ts = float("inf")
+            earliest_mt = 0.0
+            for entry in p_dir.iterdir():
+                if not entry.is_file() or entry.suffix.lower() not in all_exts:
+                    continue
+                try:
+                    st = entry.stat()
+                    ts = min(st.st_ctime, st.st_mtime)
+                    if ts < earliest_ts:
+                        earliest_ts = ts
+                        earliest_mt = st.st_mtime
+                        earliest_fp = str(entry)
+                except OSError:
+                    continue
+
+            if not earliest_fp:
+                return
+
+            ck = hashlib.md5(f"{earliest_fp}_{earliest_mt}".encode("utf-8")).hexdigest()
+            cache_file = thumbs_dir / f"{ck}.jpg"
+            if cache_file.exists():
+                img = QImage(str(cache_file))
+                if not img.isNull():
+                    self._safe_emit(self.signals.loaded, self.folder_path, img)
+                    return
+
+            if is_raw_file(earliest_fp):
+                raw_img = load_photo_qimage(earliest_fp, light=True)
+                img = raw_img.scaled(self.target_size, self.target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation) if not raw_img.isNull() else QImage()
+            else:
+                reader = QImageReader(earliest_fp)
+                reader.setAutoTransform(True)
+                orig_sz = reader.size()
+                if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
+                    reader.setScaledSize(orig_sz.scaled(self.target_size, self.target_size, Qt.KeepAspectRatio))
+                img = reader.read()
+
+            if not img.isNull():
+                try:
+                    img.save(str(cache_file), "JPG", 85)
+                except Exception:
+                    pass
+                self._safe_emit(self.signals.loaded, self.folder_path, img)
+        except Exception:
+            pass
+        finally:
+            self._safe_emit(self.signals.task_done, self.folder_path)
+
 class PhotoListModel(QAbstractListModel):
     ROLE_IS_DIR = Qt.UserRole + 1
 
@@ -1732,6 +1822,9 @@ class AdvancedCardDelegate(QStyledItemDelegate):
         self.is_remove_mode = False
         self.remove_set = set()
         self.is_trash_view = False  # 是否处于暗房废片篓视图
+        self.burst_groups = {}      # 封面路径 -> 连拍组全部路径列表
+        self.cut_set = set()        # 已剪切待移动的文件集合（半透明提示）
+        self.categories = {}
 
     def set_card_size(self, size: QSize):
         self.card_size = size
@@ -1775,33 +1868,155 @@ class AdvancedCardDelegate(QStyledItemDelegate):
 
         painter.setBrush(QBrush(card_bg))
         painter.setPen(QPen(border_color, 1.8 if (is_item_selected or is_checked) else 1.0))
-        painter.drawRoundedRect(rect, 8, 8)
+        burst_list = self.burst_groups.get(file_path) if not is_dir else None
+        is_burst_stack = bool(burst_list and len(burst_list) > 1)
+        is_cut = (file_path in self.cut_set) or (is_burst_stack and any(p in self.cut_set for p in burst_list))
+        if is_cut:
+            painter.setOpacity(0.42)
 
         label_height = 28
         img_rect = QRect(rect.left() + 6, rect.top() + 6, rect.width() - 12, rect.height() - label_height - 10)
 
-        if is_dir:
-            painter.setBrush(QBrush(QColor("#18181c")))
-            painter.setPen(QPen(QColor("#27272a"), 1.0))
-            painter.drawRoundedRect(img_rect, 6, 6)
-            painter.setFont(QFont("Segoe UI Emoji", 42))
-            painter.setPen(QColor("#f59e0b"))
-            painter.drawText(img_rect, Qt.AlignCenter, "📁")
-        else:
-            if file_path in self.thumb_cache:
-                pix = self.thumb_cache[file_path]
-                scaled_pix = pix.scaled(img_rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                x_offset = img_rect.left() + (img_rect.width() - scaled_pix.width()) // 2
-                y_offset = img_rect.top() + (img_rect.height() - scaled_pix.height()) // 2
-                painter.drawPixmap(x_offset, y_offset, scaled_pix)
-                if is_hidden:
-                    painter.fillRect(img_rect, QColor(0, 0, 0, 160))
-            else:
-                painter.setBrush(QBrush(QColor("#141417")))
-                painter.setPen(Qt.NoPen)
-                painter.drawRoundedRect(img_rect, 6, 6)
+        painter.setBrush(QBrush(card_bg))
+        painter.setPen(QPen(border_color, 1.8 if (is_item_selected or is_checked) else 1.0))
+        painter.drawRoundedRect(rect, 8, 8)
 
-        if not is_dir:
+        if is_burst_stack:
+            max_sw = int(img_rect.width() * 0.82)
+            max_sh = int(img_rect.height() * 0.82)
+            cx_img, cy_img = img_rect.center().x(), img_rect.center().y()
+
+            stack_specs = [
+                (2, -7.5, QPointF(-4, 2), False),
+                (1, 6.0, QPointF(4, 1), False),
+                (0, -1.0, QPointF(0, 0), True),
+            ]
+            for b_idx, angle, shift_pt, is_top in stack_specs:
+                if b_idx >= len(burst_list):
+                    continue
+                bp = burst_list[b_idx]
+                pix = self.thumb_cache.get(bp)
+                if pix and not pix.isNull():
+                    sc = min(max_sw / float(max(1, pix.width())), max_sh / float(max(1, pix.height())))
+                    pw, ph = pix.width() * sc, pix.height() * sc
+                else:
+                    pw, ph = float(max_sw), float(max_sh)
+
+                painter.save()
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                painter.translate(cx_img + shift_pt.x(), cy_img + shift_pt.y())
+                painter.rotate(angle)
+
+                photo_r = QRectF(-pw / 2.0, -ph / 2.0, pw, ph)
+
+                # 实体落影
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(0, 0, 0, 150))
+                painter.drawRoundedRect(photo_r.adjusted(-1, 2, 4, 6), 4, 4)
+
+                if pix and not pix.isNull():
+                    painter.drawPixmap(photo_r, pix, QRectF(pix.rect()))
+                else:
+                    painter.fillRect(photo_r, QColor("#18181c"))
+
+                if not is_top:
+                    painter.fillRect(photo_r, QColor(0, 0, 0, 75))
+                elif is_hidden:
+                    painter.fillRect(photo_r, QColor(0, 0, 0, 160))
+
+                # 暗黑极客微边框（顶层选中亮蓝，平常深灰细线）
+                b_col = QColor("#38bdf8") if (is_top and (is_checked or is_item_selected)) else QColor("#3f3f46")
+                painter.setPen(QPen(b_col, 1.8 if (is_top and is_checked) else 1.0))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawRect(photo_r)
+
+                painter.restore()
+        else:
+
+            #painter.setBrush(QBrush(card_bg))
+            #painter.setPen(QPen(border_color, 1.8 if (is_item_selected or is_checked) else 1.0))
+            #painter.drawRoundedRect(rect, 8, 8)
+
+            if is_dir:
+                # Win11 夹层文件夹图标：后盖深黄 -> 中间照片露半截 -> 前盖亮黄折页
+                fw = min(img_rect.width() - 16, int(img_rect.height() * 1.15))
+                fh = int(fw * 0.80)
+                fx = img_rect.left() + (img_rect.width() - fw) / 2.0
+                fy = img_rect.top() + (img_rect.height() - fh) / 2.0
+                r_rad = max(5.0, fw * 0.06)
+                tab_h = fh * 0.13
+                tab_w = fw * 0.36
+
+                # 1. 后层文件夹背板（含左上角小耳朵）
+                back_path = QPainterPath()
+                back_path.moveTo(fx, fy + r_rad)
+                back_path.quadTo(fx, fy, fx + r_rad, fy)
+                back_path.lineTo(fx + tab_w, fy)
+                back_path.lineTo(fx + tab_w + tab_h * 0.9, fy + tab_h)
+                back_path.lineTo(fx + fw - r_rad, fy + tab_h)
+                back_path.quadTo(fx + fw, fy + tab_h, fx + fw, fy + tab_h + r_rad)
+                back_path.lineTo(fx + fw, fy + fh - r_rad)
+                back_path.quadTo(fx + fw, fy + fh, fx + fw - r_rad, fy + fh)
+                back_path.lineTo(fx + r_rad, fy + fh)
+                back_path.quadTo(fx, fy + fh, fx, fy + fh - r_rad)
+                back_path.closeSubpath()
+
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#e5a922"))
+                painter.drawPath(back_path)
+
+                # 2. 中间夹层：最早日期的照片缩略图
+                if file_path in self.thumb_cache:
+                    pix = self.thumb_cache[file_path]
+                    inset_x = fw * 0.045
+                    photo_r = QRectF(
+                        fx + inset_x,
+                        fy + tab_h + fh * 0.05,
+                        fw - inset_x * 2,
+                        fh * 0.65,
+                    )
+                    clip_p = QPainterPath()
+                    clip_p.addRoundedRect(photo_r, 4, 4)
+                    painter.save()
+                    painter.setClipPath(clip_p)
+                    scaled_pix = pix.scaled(photo_r.size().toSize(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+                    sx = (scaled_pix.width() - int(photo_r.width())) // 2
+                    sy = (scaled_pix.height() - int(photo_r.height())) // 2
+                    painter.drawPixmap(photo_r.topLeft(), scaled_pix, QRectF(sx, sy, photo_r.width(), photo_r.height()))
+                    painter.restore()
+
+                # 3. 前层亮黄折页盖板（盖住照片下半截）
+                flap_top = fy + fh * 0.48
+                dip_y = flap_top + fh * 0.075
+                front_path = QPainterPath()
+                front_path.moveTo(fx, dip_y + r_rad)
+                front_path.quadTo(fx, dip_y, fx + r_rad, dip_y)
+                front_path.lineTo(fx + fw * 0.34, dip_y)
+                front_path.lineTo(fx + fw * 0.43, flap_top)
+                front_path.lineTo(fx + fw - r_rad, flap_top)
+                front_path.quadTo(fx + fw, flap_top, fx + fw, flap_top + r_rad)
+                front_path.lineTo(fx + fw, fy + fh - r_rad)
+                front_path.quadTo(fx + fw, fy + fh, fx + fw - r_rad, fy + fh)
+                front_path.lineTo(fx + r_rad, fy + fh)
+                front_path.quadTo(fx, fy + fh, fx, fy + fh - r_rad)
+                front_path.closeSubpath()
+
+                painter.setPen(QPen(QColor("#fef08a"), 1.0))
+                painter.setBrush(QColor("#fcd34d"))
+                painter.drawPath(front_path)
+            else:
+                if file_path in self.thumb_cache:
+                    pix = self.thumb_cache[file_path]
+                    scaled_pix = pix.scaled(img_rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                    x_offset = img_rect.left() + (img_rect.width() - scaled_pix.width()) // 2
+                    y_offset = img_rect.top() + (img_rect.height() - scaled_pix.height()) // 2
+                    painter.drawPixmap(x_offset, y_offset, scaled_pix)
+                    if is_hidden:
+                        painter.fillRect(img_rect, QColor(0, 0, 0, 160))
+                else:
+                    painter.setBrush(QBrush(QColor("#141417")))
+                    painter.setPen(Qt.NoPen)
+                    painter.drawRoundedRect(img_rect, 6, 6)
             # 废片篓模式：右上角绘制专属高亮绿色「↩ 恢复」按钮
             if self.is_darkroom and self.is_trash_view:
                 rst_rect = QRect(rect.right() - 58, rect.top() + 8, 50, 22)
@@ -1885,6 +2100,38 @@ class AdvancedCardDelegate(QStyledItemDelegate):
                 painter.setPen(QColor(btn_col))
                 painter.drawText(eye_rect, Qt.AlignCenter, btn_char)
 
+        if is_burst_stack:
+            sel_in_stack = sum(1 for p in burst_list if p in self.selected_set)
+            if sel_in_stack == len(burst_list):
+                sel_tag = f" · ✓全选({sel_in_stack})"
+            elif sel_in_stack > 0:
+                sel_tag = f" · ✓{sel_in_stack}/{len(burst_list)}"
+            else:
+                sel_tag = ""
+            b_txt = f"⚡ {len(burst_list)}连拍{sel_tag}"
+            b_font = QFont("Segoe UI", 8, QFont.Bold)
+            painter.setFont(b_font)
+            b_w = QFontMetrics(b_font).horizontalAdvance(b_txt) + 12
+            b_rect = QRect(rect.right() - b_w - 8, rect.bottom() - label_height - 26, b_w, 20)
+            painter.setBrush(QColor(12, 74, 110, 225) if sel_in_stack > 0 else QColor(15, 15, 20, 220))
+            painter.setPen(QPen(QColor("#38bdf8"), 1.2))
+            painter.drawRoundedRect(b_rect, 4, 4)
+            painter.setPen(QColor("#e0f2fe"))
+            painter.drawText(b_rect, Qt.AlignCenter, b_txt)
+            painter.setOpacity(1.0)
+
+        cat_label = self.categories.get(file_path, "") if not is_dir else ""
+        if cat_label and not is_burst_stack:
+            c_font = QFont("Segoe UI", 8, QFont.Bold)
+            painter.setFont(c_font)
+            cw = QFontMetrics(c_font).horizontalAdvance(cat_label) + 10
+            c_rect = QRect(img_rect.left() + 4, img_rect.bottom() - 22, cw, 18)
+            painter.setBrush(QColor(15, 15, 20, 200))
+            painter.setPen(QPen(QColor("#3f3f46"), 1.0))
+            painter.drawRoundedRect(c_rect, 4, 4)
+            painter.setPen(QColor("#a5f3fc"))
+            painter.drawText(c_rect, Qt.AlignCenter, cat_label)
+        
         text_rect = QRect(rect.left() + 8, rect.bottom() - label_height, rect.width() - 16, label_height)
         if is_dir:
             name_color = "#f59e0b" if is_hover else "#e4e4e7"
@@ -1905,6 +2152,7 @@ class AdvancedGalleryView(QListView):
     sig_zoom_requested = Signal(int)
     sig_selection_state_changed = Signal()
     sig_card_badge_clicked = Signal(str, str)
+    sig_burst_right_clicked = Signal(str, QRect)
 
     def update_scroll_step(self, step: int):
         self.verticalScrollBar().setSingleStep(max(15, min(250, step)))
@@ -1947,6 +2195,16 @@ class AdvancedGalleryView(QListView):
             super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.RightButton:
+            idx = self.indexAt(event.pos())
+            if idx.isValid() and not bool(idx.data(PhotoListModel.ROLE_IS_DIR)):
+                fp = idx.data(Qt.UserRole)
+                if fp in self.delegate.burst_groups and len(self.delegate.burst_groups[fp]) > 1:
+                    vr = self.visualRect(idx)
+                    self.sig_burst_right_clicked.emit(fp, vr)
+                    event.accept()
+                    return
+                
         if event.button() == Qt.LeftButton:
             idx = self.indexAt(event.pos())
             is_dir = bool(idx.data(PhotoListModel.ROLE_IS_DIR)) if idx.isValid() else False
@@ -1976,10 +2234,11 @@ class AdvancedGalleryView(QListView):
                         if p and not r_is_dir:
                             rset.add(p)
                 else:
+                    targets = self.delegate.burst_groups.get(file_path, [file_path])
                     if file_path in rset:
-                        rset.remove(file_path)
+                        rset.difference_update(targets)
                     else:
-                        rset.add(file_path)
+                        rset.update(targets)
                     self.last_clicked_row = cur_row
                 self.sig_selection_state_changed.emit()
                 self.viewport().update()
@@ -2004,7 +2263,10 @@ class AdvancedGalleryView(QListView):
             if self.delegate.is_selection_mode and idx.isValid() and not is_dir:
                 cur_row = idx.row()
                 modifiers = event.modifiers()
+                file_path = idx.data(Qt.UserRole)
+                targets = self.delegate.burst_groups.get(file_path, [file_path])
 
+                # 1. Shift + 连选：区间内所有连拍组全量吃入
                 if (modifiers & Qt.ShiftModifier) and self.last_clicked_row != -1:
                     start_r = min(self.last_clicked_row, cur_row)
                     end_r = max(self.last_clicked_row, cur_row)
@@ -2012,40 +2274,25 @@ class AdvancedGalleryView(QListView):
                     for r in range(start_r, end_r + 1):
                         p, r_is_dir = model.get_item(r)
                         if p and not r_is_dir:
-                            self.delegate.selected_set.add(p)
-                    self.sig_selection_state_changed.emit()
-                    self.viewport().update()
-                    event.accept()
-                    return
-
-                elif modifiers & Qt.ControlModifier:
-                    file_path = idx.data(Qt.UserRole)
-                    if file_path in self.delegate.selected_set:
-                        self.delegate.selected_set.remove(file_path)
-                    else:
-                        self.delegate.selected_set.add(file_path)
+                            sub_targets = self.delegate.burst_groups.get(p, [p])
+                            self.delegate.selected_set.update(sub_targets)
                     self.last_clicked_row = cur_row
                     self.sig_selection_state_changed.emit()
                     self.viewport().update()
                     event.accept()
                     return
 
-                item_rect = self.visualRect(idx)
-                rel_x = event.pos().x() - item_rect.left()
-                rel_y = event.pos().y() - item_rect.top()
-                if rel_x <= 36 and rel_y <= 36:
-                    file_path = idx.data(Qt.UserRole)
-                    if file_path in self.delegate.selected_set:
-                        self.delegate.selected_set.remove(file_path)
-                    else:
-                        self.delegate.selected_set.add(file_path)
-                    self.last_clicked_row = cur_row
-                    self.sig_selection_state_changed.emit()
-                    self.viewport().update()
-                    event.accept()
-                    return
+                # 2. 普通点击 / Ctrl+点击：点卡片任意位置，整组连拍当成 1 张全选 / 全取消
+                if file_path in self.delegate.selected_set:
+                    self.delegate.selected_set.difference_update(targets)
+                else:
+                    self.delegate.selected_set.update(targets)
 
                 self.last_clicked_row = cur_row
+                self.sig_selection_state_changed.emit()
+                self.viewport().update()
+                event.accept()
+                return
 
         super().mousePressEvent(event)
 
@@ -2494,6 +2741,18 @@ class SinglePhotoViewer(QWidget):
         # 5. 单排紧凑胶囊按钮样式 (高度 22px，清爽展开)
         self._EYE_BTN_NORMAL = "QPushButton { background-color: transparent; border: 1px solid transparent; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #d4d4d8; } QPushButton:hover { background-color: #27272e; color: #38bdf8; }"
         self._EYE_BTN_ACTIVE = "QPushButton { background-color: #0c4a6e; border: 1px solid #0284c7; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #38bdf8; }"
+        self.burst_group_photos = []
+        self.full_photo_list = []
+        self.is_viewing_all_photos = False
+
+        self._SCOPE_BTN_BURST = "QPushButton { background-color: #1e293b; border: 1px solid #0284c7; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #38bdf8; } QPushButton:hover { background-color: #0c4a6e; }"
+        self._SCOPE_BTN_ALL = "QPushButton { background-color: #143521; border: 1px solid #16a34a; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #4ade80; } QPushButton:hover { background-color: #15803d; }"
+
+        self.btn_burst_scope = QPushButton("📦 连拍内")
+        self.btn_burst_scope.setStyleSheet(self._SCOPE_BTN_BURST)
+        self.btn_burst_scope.setToolTip("点击切换：仅在连拍组内挑选 ⇄ 穿透全卷观察连拍外的照片")
+        self.btn_burst_scope.setVisible(False)
+        self.btn_burst_scope.clicked.connect(self._toggle_burst_scope)
         self.btn_eye_zoom = QPushButton("👁️ 特写")
         self.btn_eye_zoom.setStyleSheet(self._EYE_BTN_NORMAL)
         self.btn_eye_zoom.setToolTip(f"眼部特写 ({load_shortcuts()['eye_zoom']})")
@@ -2811,7 +3070,22 @@ class SinglePhotoViewer(QWidget):
     def _on_viewer_filter_toggled(self, checked: bool):
         self.sig_filter_mode_toggled.emit(checked)
 
-    def load_context(self, index: int, photo_list: list, thumb_cache=None, is_marked: bool = False, is_trash_view: bool = False):
+    def load_context(self, index: int, photo_list: list, thumb_cache=None, is_marked: bool = False, is_trash_view: bool = False,
+                     burst_group_photos: list | None = None, full_photo_list: list | None = None):
+        self.photo_list = list(photo_list)
+        self.current_index = index
+        self.is_trash_view_mode = is_trash_view
+
+        self.burst_group_photos = list(burst_group_photos) if burst_group_photos else []
+        self.full_photo_list = list(full_photo_list) if full_photo_list else []
+        self.is_viewing_all_photos = False
+
+        if self.burst_group_photos and len(self.burst_group_photos) > 1 and self.full_photo_list and len(self.full_photo_list) > len(self.burst_group_photos):
+            self.btn_burst_scope.setVisible(True)
+            self.btn_burst_scope.setText(f"📦 连拍内 ({len(self.burst_group_photos)})")
+            self.btn_burst_scope.setStyleSheet(self._SCOPE_BTN_BURST)
+        else:
+            self.btn_burst_scope.setVisible(False)
         self.photo_list = list(photo_list)
         self.current_index = index
         self.is_trash_view_mode = is_trash_view
@@ -3204,6 +3478,34 @@ class SinglePhotoViewer(QWidget):
         else:
             self.btn_lock_viewport.setText("🔓 锁视口")
             self.btn_lock_viewport.setStyleSheet(self._LOCK_VP_NORMAL)
+
+    def _toggle_burst_scope(self):
+        """穿透切换：仅连拍组内 ⇄ 穿透全卷观察连拍外的照片"""
+        if not self.burst_group_photos or not self.full_photo_list:
+            return
+
+        cur_p = self.get_active_path()
+
+        if not self.is_viewing_all_photos:
+            # 切到全卷浏览
+            self.is_viewing_all_photos = True
+            new_idx = self.full_photo_list.index(cur_p) if cur_p in self.full_photo_list else 0
+            self.photo_list = list(self.full_photo_list)
+            self.current_index = new_idx
+            self.btn_burst_scope.setText("🌐 观察连拍外")
+            self.btn_burst_scope.setStyleSheet(self._SCOPE_BTN_ALL)
+        else:
+            # 切回连拍组内
+            self.is_viewing_all_photos = False
+            new_idx = self.burst_group_photos.index(cur_p) if cur_p in self.burst_group_photos else 0
+            self.photo_list = list(self.burst_group_photos)
+            self.current_index = new_idx
+            self.btn_burst_scope.setText(f"📦 连拍内 ({len(self.burst_group_photos)})")
+            self.btn_burst_scope.setStyleSheet(self._SCOPE_BTN_BURST)
+
+        self.filmstrip_model.set_photos(self.photo_list)
+        self._load_current_photo()
+        self._relayout_overlays()
 
     def _toggle_eye_zoom(self):
         """特写开关：依据当前激活窗格的倍率独立切换特写/还原"""
@@ -5010,6 +5312,20 @@ class DarkroomExportWorker(QThread):
         orphan_count = 0
 
         enable_xmp = self.config.get("enable_xmp_sidecar", True)
+        gps_lookup = {}
+        if enable_xmp and (enable_raw or smb_cr3_dir):
+            try:
+                from map_view import load_gps_cache
+                cache_root = get_app_cache_root()
+                for sub in cache_root.iterdir():
+                    if sub.is_dir():
+                        c_files = load_gps_cache(sub).get("files", {})
+                        for fp_k, rec in c_files.items():
+                            if isinstance(rec, list) and len(rec) >= 3 and rec[1] is not None and rec[2] is not None:
+                                gps_lookup[fp_k] = (float(rec[1]), float(rec[2]), 0.0)
+            except Exception:
+                pass
+
         if enable_raw or smb_cr3_dir:
             for p_str in self.unhidden_photos:
                 src = Path(p_str)
@@ -5033,15 +5349,24 @@ class DarkroomExportWorker(QThread):
                 if raw_file:
                     self.sig_progress.emit(cur_step, total_steps, f"匹配生肉 RAW: {raw_file.name}")
                     r = parse_photo_rating(str(raw_file)) or parse_photo_rating(str(src))
+                    gps_pt = gps_lookup.get(str(raw_file)) or gps_lookup.get(str(src))
+
+                    xmp_bytes = b""
+                    if enable_xmp and (r > 0 or gps_pt is not None):
+                        try:
+                            from track_syncer import build_xmp_packet
+                            xmp_bytes = build_xmp_packet(rating=r, gps=gps_pt)
+                        except Exception:
+                            xmp_bytes = _minimal_packet(r) if r > 0 else b""
 
                     if cr3_dir:
                         dst_raw = cr3_dir / raw_file.name
                         shutil.copy2(raw_file, dst_raw)
                         cr3_copied_count += 1
-                        # 仅在导出目标目录下创建 1KB .xmp 伴侣文件送过去，本地原图绝不污染
-                        if enable_xmp and r > 0:
+                        # 仅在导出目标目录下创建 1KB .xmp 伴侣文件（星级 + GPS），本地原图绝不污染
+                        if xmp_bytes:
                             try:
-                                dst_raw.with_suffix('.xmp').write_bytes(_minimal_packet(r))
+                                dst_raw.with_suffix('.xmp').write_bytes(xmp_bytes)
                             except Exception:
                                 pass
 
@@ -5051,9 +5376,9 @@ class DarkroomExportWorker(QThread):
                             shutil.copy2(raw_file, smb_dst_raw)
                             smb_copied_count += 1
                             # 同步送达移动端 / iPad 共享目录
-                            if enable_xmp and r > 0:
+                            if xmp_bytes:
                                 try:
-                                    smb_dst_raw.with_suffix('.xmp').write_bytes(_minimal_packet(r))
+                                    smb_dst_raw.with_suffix('.xmp').write_bytes(xmp_bytes)
                                 except Exception:
                                     pass
                         except Exception:
@@ -5366,6 +5691,15 @@ class AlbumPageWidget(QWidget):
         self._all_raws = []
         self._sub_dirs = []
         self.ratings = {}
+        self.photo_locations = {}
+        self.categories = {}
+        self._classify_worker = None
+        self.face_clusters = []
+        self.photo_people = {}
+        self.active_person_id = None
+        self._face_worker = None
+        self._face_job_id = 0
+        self._retired_face_workers = set()
         self.model = PhotoListModel()
         self.active_cache_dir = None
         self._live_thumb_tasks = set()   # QRunnable 存续保险（防 autoDelete 与 GC 双重析构）
@@ -5468,10 +5802,32 @@ class AlbumPageWidget(QWidget):
         row2_gal.setContentsMargins(0, 0, 0, 0)
         row2_gal.setSpacing(8)
 
+        self.btn_back_to_chars = QPushButton("‹ 返回角色墙")
+        self.btn_back_to_chars.setVisible(False)
+        self.btn_back_to_chars.setStyleSheet("QPushButton { background-color: #0284c7; border: none; border-radius: 4px; padding: 4px 10px; font-weight: bold; color: #ffffff; } QPushButton:hover { background-color: #0369a1; }")
+        self.btn_back_to_chars.clicked.connect(self._back_to_character_wall)
+        row2_gal.addWidget(self.btn_back_to_chars)
+
         self.btn_select_mode = QPushButton("☑ 选择照片")
         self.btn_select_mode.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 12px; font-weight: bold; } QPushButton:hover { background-color: #3f3f46; }")
         self.btn_select_mode.clicked.connect(self._toggle_selection_mode)
         row2_gal.addWidget(self.btn_select_mode)
+
+        self.btn_burst_group = QPushButton("📦 连拍分组")
+        self.btn_burst_group.setCheckable(True)
+        self.btn_burst_group.setToolTip("开启后按快门时间与画面连续性自动叠放连拍/快速单点照片；右击堆叠卡片炸开铺满屏幕")
+        self.btn_burst_group.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:checked { background-color: #0c4a6e; border-color: #38bdf8; color: #38bdf8; } QPushButton:hover { background-color: #3f3f46; }")
+        self.btn_burst_group.toggled.connect(self._on_burst_group_toggled)
+        row2_gal.addWidget(self.btn_burst_group)
+        self.btn_ai_classify = QPushButton("🏷️ AI 分类")
+        self.btn_ai_classify.setToolTip("利用本地 YOLOv8 + 场景分析，对当前目录进行 人像 / 风景 / 飞鸟 / 动物 分类")
+        self.btn_ai_classify.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:hover { background-color: #3f3f46; color: #38bdf8; }")
+        self.btn_ai_classify.clicked.connect(self._on_ai_classify_clicked)
+
+        self.btn_ai_faces = QPushButton("🧑‍🤝‍🧑 人物聚类")
+        self.btn_ai_faces.setToolTip("利用本地 SCRFD + ArcFace，将同一模特/Coser 的照片自动聚在一起（双击角色头像查看照片）")
+        self.btn_ai_faces.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:hover { background-color: #3f3f46; color: #38bdf8; }")
+        self.btn_ai_faces.clicked.connect(self._on_ai_faces_clicked)
 
         lbl_fmt = QLabel("格式:")
         lbl_fmt.setStyleSheet("color: #a1a1aa; font-size: 12px;")
@@ -5490,22 +5846,126 @@ class AlbumPageWidget(QWidget):
         row2_gal.addWidget(lbl_sort)
 
         self.combo_sort = QComboBox()
-        self.combo_sort.setMinimumWidth(150)
+        self.combo_sort.setMinimumWidth(140)
         self.combo_sort.addItem("创建日期 (新→旧)", "mtime_desc")
         self.combo_sort.addItem("创建日期 (旧→新)", "mtime_asc")
         self.combo_sort.addItem("文件名 (A→Z)", "name")
         self.combo_sort.addItem("文件大小 (大→小)", "size_desc")
         self.combo_sort.addItem("⭐ 打星优先 (高→低)", "rating")
+        self.combo_sort.addItem("🗺️ 地图模式 (拍摄地点)", "map")
+        self.combo_sort.addItem("🧑‍🤝‍🧑 角色模式 (按人物)", "character")
+        self.combo_sort.addItem("🕰️ 时间轴模式 (Cover Flow)", "timeline")
         self.combo_sort.currentIndexChanged.connect(self._on_sort_or_filter_changed)
         row2_gal.addWidget(self.combo_sort)
 
-        self.combo_filter = QComboBox()
-        self.combo_filter.setMinimumWidth(105)
-        self.combo_filter.addItem("全部照片", "all")
-        self.combo_filter.addItem("仅已打星 ⭐", "rated")
-        self.combo_filter.addItem("仅未打星", "unrated")
-        self.combo_filter.currentIndexChanged.connect(self._on_sort_or_filter_changed)
-        row2_gal.addWidget(self.combo_filter)
+        lbl_date = QLabel("日期:")
+        lbl_date.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        row2_gal.addWidget(lbl_date)
+
+        self.combo_date = QComboBox()
+        self.combo_date.setMinimumWidth(112)
+        self.combo_date.addItem("最近 3 个月", "90d")
+        self.combo_date.addItem("最近 30 天", "30d")
+        self.combo_date.addItem("最近 1 年", "1y")
+        cur_y = datetime.now().year
+        for yr in range(cur_y, cur_y - 3, -1):
+            self.combo_date.addItem(f"{yr} 年", f"year_{yr}")
+        self.combo_date.addItem("📅 全部时间", "all")
+        self.combo_date.currentIndexChanged.connect(self._on_sort_or_filter_changed)
+        row2_gal.addWidget(self.combo_date)
+
+        self.star_filter_mode = "all"
+        self.btn_filter_menu = QPushButton("全部照片 ▾")
+        self.btn_filter_menu.setMinimumWidth(115)
+        self.btn_filter_menu.setStyleSheet(
+            "QPushButton { background-color: #1c1c22; border: 1px solid #3f3f46; border-radius: 6px; padding: 6px 10px; color: #fafafa; text-align: left; font-weight: normal; }"
+            "QPushButton:hover, QPushButton:focus { border: 1px solid #38bdf8; }"
+            "QPushButton::menu-indicator { image: none; width: 0px; }"
+        )
+        self.filter_menu = QMenu(self)
+        self.filter_menu.setStyleSheet(
+            "QMenu { background-color: #18181e; border: 1px solid #3f3f46; border-radius: 6px; padding: 6px; color: #e4e4e7; }"
+            "QMenu::item { padding: 5px 14px; border-radius: 4px; }"
+            "QMenu::item:selected { background-color: #0284c7; color: #ffffff; }"
+            "QMenu::separator { height: 1px; background: #27272f; margin: 4px 6px; }"
+        )
+        self.btn_filter_menu.setMenu(self.filter_menu)
+
+        from PySide6.QtWidgets import QWidgetAction
+        from PySide6.QtGui import QActionGroup
+
+        star_group = QActionGroup(self)
+        star_group.setExclusive(True)
+        self._star_actions = {}
+        for label, mode_val in (("全部照片", "all"), ("仅已打星 ⭐", "rated"), ("仅未打星", "unrated")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setChecked(mode_val == "all")
+            act.triggered.connect(lambda ch=False, m=mode_val: self._on_star_filter_selected(m))
+            star_group.addAction(act)
+            self.filter_menu.addAction(act)
+            self._star_actions[mode_val] = act
+
+        # AI 工具集中在“仅未打星”正下方，不再占用顶部工具栏。
+        ai_tools_w = QWidget()
+        ai_tools_l = QVBoxLayout(ai_tools_w)
+        ai_tools_l.setContentsMargins(8, 3, 8, 3)
+        ai_tools_l.setSpacing(4)
+        for btn in (self.btn_ai_classify, self.btn_ai_faces):
+            btn.setMinimumWidth(160)
+            ai_tools_l.addWidget(btn)
+            btn.clicked.connect(self.filter_menu.hide)
+        self.ai_tools_menu_action = QWidgetAction(self.filter_menu)
+        self.ai_tools_menu_action.setDefaultWidget(ai_tools_w)
+        self.filter_menu.addAction(self.ai_tools_menu_action)
+
+        self.filter_menu.addSeparator()
+
+        # 快捷 全选 / 全不选 按钮行
+        ops_w = QWidget()
+        ops_l = QHBoxLayout(ops_w)
+        ops_l.setContentsMargins(8, 2, 8, 4)
+        ops_l.setSpacing(6)
+        b_all = QPushButton("全选")
+        b_none = QPushButton("全不选")
+        for b in (b_all, b_none):
+            b.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 3px; padding: 2px 10px; font-size: 11px; color: #e4e4e7; } QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }")
+        b_all.clicked.connect(lambda: self._set_all_cat_checkboxes(True))
+        b_none.clicked.connect(lambda: self._set_all_cat_checkboxes(False))
+        ops_l.addWidget(b_all)
+        ops_l.addWidget(b_none)
+        ops_act = QWidgetAction(self.filter_menu)
+        ops_act.setDefaultWidget(ops_w)
+        self.filter_menu.addAction(ops_act)
+
+        # 全部分类复选框（点选不关闭菜单）
+        self.cat_checkboxes = {}
+        cat_defs = [
+            ("person", "👤 人像 (含多人)"),
+            ("landscape", "🏞️ 风景"),
+            ("bird", "🐦 飞鸟"),
+            ("animal", "🐾 动物"),
+            ("urban", "🏙️ 建筑 / 夜景"),
+            ("food", "🍔 美食 / 餐饮"),
+            ("item", "📦 物品"),
+            ("screen", "📱 屏幕 / 截图"),
+            ("other", "🏺 静物 / 其他"),
+        ]
+        for key, label in cat_defs:
+            row_w = QWidget()
+            row_l = QHBoxLayout(row_w)
+            row_l.setContentsMargins(10, 2, 12, 2)
+            cb = QCheckBox(label)
+            cb.setChecked(True)
+            cb.setStyleSheet("QCheckBox { color: #e4e4e7; font-size: 12px; spacing: 6px; } QCheckBox:checked { color: #38bdf8; font-weight: bold; }")
+            cb.toggled.connect(self._on_cat_checkbox_changed)
+            row_l.addWidget(cb)
+            wa = QWidgetAction(self.filter_menu)
+            wa.setDefaultWidget(row_w)
+            self.filter_menu.addAction(wa)
+            self.cat_checkboxes[key] = cb
+
+        row2_gal.addWidget(self.btn_filter_menu)
 
         self.edit_search = QLineEdit()
         self.edit_search.setPlaceholderText("🔍 搜索文件夹 / 文件名...")
@@ -5548,19 +6008,29 @@ class AlbumPageWidget(QWidget):
         idx = self.combo_sort.findData(settings.value("album_sort_mode", "mtime_desc"))
         self.combo_sort.setCurrentIndex(max(0, idx))
         self.combo_sort.blockSignals(False)
-        self.combo_filter.blockSignals(True)
-        idx = self.combo_filter.findData(settings.value("album_filter_mode", "all"))
-        self.combo_filter.setCurrentIndex(max(0, idx))
-        self.combo_filter.blockSignals(False)
+        self.combo_date.blockSignals(True)
+        idx_d = self.combo_date.findData(settings.value("album_date_filter", "90d"))
+        self.combo_date.setCurrentIndex(max(0, idx_d))
+        self.combo_date.blockSignals(False)
+        saved_star = str(settings.value("album_filter_mode", "all"))
+        if saved_star in self._star_actions:
+            self.star_filter_mode = saved_star
+            self._star_actions[saved_star].setChecked(True)
+        self._refresh_filter_btn_text()
 
         # 【核心实例】画廊网格视图
         self.gallery = AdvancedGalleryView(self, is_darkroom=False)
         self.gallery.setModel(self.model)
         self.gallery.delegate.ratings = self.ratings
+        self.categories = load_class_cache(self.active_cache_dir)
+        self.gallery.delegate.categories = self.categories
         self.gallery.doubleClicked.connect(self._on_gallery_double_clicked)
         self.gallery.selectionModel().currentChanged.connect(self._on_current_changed)
         self.gallery.sig_zoom_requested.connect(self._on_grid_zoom_step)
         self.gallery.sig_selection_state_changed.connect(self._on_selection_updated)
+        self.gallery.sig_burst_right_clicked.connect(self._on_burst_right_clicked)
+
+        
         g_layout.addWidget(self.gallery, stretch=1)
 
         # 底部控制条
@@ -5577,6 +6047,15 @@ class AlbumPageWidget(QWidget):
         b_layout.addWidget(lbl_hint)
 
         b_layout.addStretch()
+
+        self.btn_reassign_char = QPushButton("🏷️ 将角色修正至...", bottom_bar)
+        self.btn_reassign_char.setStyleSheet(
+            "QPushButton { background-color: #27272a; color: #38bdf8; font-weight: bold; font-size: 12px; border: 1px solid #0284c7; border-radius: 12px; padding: 4px 14px; }"
+            "QPushButton:hover { background-color: #0c4a6e; color: #ffffff; }"
+        )
+        self.btn_reassign_char.setVisible(False)
+        self.btn_reassign_char.clicked.connect(self._on_reassign_char_clicked)
+        b_layout.addWidget(self.btn_reassign_char)
 
         self.btn_enter_darkroom = QPushButton("🧪 进入暗房 (已选 0 张)  ➔", bottom_bar)
         self.btn_enter_darkroom.setStyleSheet("""
@@ -5652,6 +6131,7 @@ class AlbumPageWidget(QWidget):
         tool_capsule_l = QHBoxLayout(tool_capsule)
         tool_capsule_l.setContentsMargins(2, 2, 2, 2)
         tool_capsule_l.setSpacing(3)
+        tool_capsule_l.addWidget(self.photo_viewer.btn_burst_scope)
         tool_capsule_l.addWidget(self.photo_viewer.btn_eye_zoom)
         tool_capsule_l.addWidget(self.photo_viewer.btn_af_toggle)
         tool_capsule_l.addWidget(self.photo_viewer.btn_lock_viewport)
@@ -5666,6 +6146,23 @@ class AlbumPageWidget(QWidget):
 
         self.page_stack.addWidget(self.photo_viewer)
 
+        self.map_view = MapGalleryWidget(self)
+        self.map_view.sig_open_photo.connect(self._on_map_open_photo)
+        self.map_view.sig_locations_updated.connect(self._on_locations_updated)
+        self.page_stack.addWidget(self.map_view)
+
+        self.character_view = CharacterGridWidget(self)
+        self.character_view.sig_character_selected.connect(self._on_character_wall_selected)
+        self.character_view.sig_cluster_requested.connect(self._on_ai_faces_clicked)
+        self.character_view.sig_rename_requested.connect(self._rename_person_cluster)
+        self.character_view.sig_merge_requested.connect(self._on_drag_merge_characters)
+        self.character_view.sig_delete_requested.connect(self._on_drag_delete_character)
+        self.page_stack.addWidget(self.character_view)
+        self.timeline_view = TimelineCoverFlowWidget(self)
+        self.timeline_view.sig_open_photo.connect(self._on_timeline_open_photo)
+        self.timeline_view.sig_folder_changed.connect(self._on_timeline_folder_changed)
+        self.page_stack.addWidget(self.timeline_view)
+
         root_layout.addWidget(self.page_stack)
 
     def _load_initial_default_path(self):
@@ -5673,6 +6170,34 @@ class AlbumPageWidget(QWidget):
         default_path = settings.value("default_album_path", "") or settings.value(self.settings_dir_key, "")
         if default_path and Path(default_path).exists() and Path(default_path).is_dir():
             self.load_folder(default_path, record_history=True)
+
+    def open_photo_direct(self, file_path: str):
+        """外部双击/右键单张照片打开时，直接跳过网格，毫秒级炸进大图检视器看图验焦"""
+        p = Path(file_path)
+        if not p.exists() or not p.is_file():
+            return
+        folder = str(p.parent)
+        self.load_folder(folder, record_history=True)
+
+        full_list = getattr(self, "_ungrouped_photos", self.photos)
+        abs_target = str(p)
+        if abs_target not in full_list:
+            full_list = [abs_target] + [x for x in full_list if x != abs_target]
+
+        idx = full_list.index(abs_target) if abs_target in full_list else 0
+        is_checked = abs_target in self.gallery.delegate.selected_set
+        self.photo_viewer.load_context(
+            idx, full_list,
+            thumb_cache=self.gallery.delegate.thumb_cache,
+            is_marked=is_checked,
+            full_photo_list=full_list
+        )
+        self.row1_widget.setVisible(False)
+        self.row2_gallery_box.setVisible(False)
+        self.row2_viewer_box.setVisible(True)
+        self.page_stack.setCurrentIndex(2)
+        self.photo_viewer.setFocus()
+        self.sig_viewer_active.emit(True)
 
     def _on_address_entered(self):
         text_path = self.edit_address.text().strip()
@@ -5732,8 +6257,12 @@ class AlbumPageWidget(QWidget):
         if sel_count > 0:
             self.btn_enter_darkroom.setText(f"🧪 进入暗房 (已选 {sel_count} 张)  ➔")
             self.btn_enter_darkroom.setVisible(True)
+            if hasattr(self, "btn_reassign_char"):
+                self.btn_reassign_char.setVisible(True)
         else:
             self.btn_enter_darkroom.setVisible(False)
+            if hasattr(self, "btn_reassign_char"):
+                self.btn_reassign_char.setVisible(False)
 
     def _on_viewer_rating_requested(self, file_path: str, rating: int):
         """DPP 式打星: 写入 -> 回读校验 -> 三处联动(标题栏/卡片徽标/排序过滤)"""
@@ -5812,6 +6341,40 @@ class AlbumPageWidget(QWidget):
             pass
         return candidate
 
+    def _clear_character_state(self):
+        """切换源文件夹时先移除上一个文件夹的全部角色状态。"""
+        self.face_clusters = []
+        self.photo_people = {}
+        self.active_person_id = None
+        if hasattr(self, "character_view"):
+            self.character_view.selected_pid = None
+            self.character_view.set_clusters([])
+        self._rebuild_face_bar()
+
+    def _load_character_state(self):
+        """只从当前源文件夹对应的缓存子目录恢复角色状态。"""
+        cached = load_face_cache(self.active_cache_dir)
+        clusters = cached.get("clusters", [])
+        photo_people = cached.get("photo_people", {})
+        self.face_clusters = list(clusters) if isinstance(clusters, list) else []
+        self.photo_people = dict(photo_people) if isinstance(photo_people, dict) else {}
+        self.active_person_id = None
+        if hasattr(self, "character_view"):
+            self.character_view.selected_pid = None
+            self.character_view.set_clusters(self._get_active_clusters())
+        self._rebuild_face_bar()
+
+    def _cancel_face_worker(self):
+        """作废旧任务回调；未退出线程保留引用，但不再接收其结果。"""
+        self._face_job_id += 1
+        worker = self._face_worker
+        self._face_worker = None
+        if worker is not None and worker.isRunning():
+            self._retired_face_workers.add(worker)
+            worker.finished.connect(lambda w=worker: self._retired_face_workers.discard(w))
+            worker.cancel()
+            worker.wait(200)
+
     def load_folder(self, folder_path: str, record_history: bool = True):
         p = Path(folder_path.strip())
         if not p.exists() or not p.is_dir():
@@ -5827,9 +6390,23 @@ class AlbumPageWidget(QWidget):
             self.nav_index = len(self.nav_history) - 1
             self._update_nav_buttons()
 
+        classify_worker = self._classify_worker
+        if classify_worker is not None and classify_worker.isRunning():
+            classify_worker.cancel()
+            classify_worker.wait(200)
+        self._cancel_face_worker()
+        self._clear_character_state()
+        self.btn_ai_faces.setEnabled(True)
+        self.btn_ai_faces.setText("🧑‍🤝‍🧑 人物聚类")
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(False)
+
         self.active_cache_dir = self._resolve_folder_cache_dir(p)
+        migrate_legacy_cache(self.active_cache_dir)
         self.gallery.delegate.clear_cache()
         cached_ratings_map = self._load_ratings_cache(self.active_cache_dir)
+        self.photo_locations = load_cached_locations(self.active_cache_dir)
 
         sub_dirs = []
         found_jpgs = []
@@ -5849,6 +6426,10 @@ class AlbumPageWidget(QWidget):
         self._sub_dirs = sub_dirs
         self._all_jpgs = found_jpgs
         self._all_raws = found_raws
+
+        self._root_agg_photos = []
+        self._root_person_photos = {}
+        self._load_character_state()
         if hasattr(self, "edit_search"):
             self.edit_search.blockSignals(True)
             self.edit_search.clear()
@@ -5869,29 +6450,75 @@ class AlbumPageWidget(QWidget):
 
         self._rebuild_photo_list()
 
-        if not self.photos:
-            self.page_stack.setCurrentIndex(0)
+        warmup_list = getattr(self, "_ungrouped_photos", self.photos)
+        filtered_dirs = self._get_filtered_subdirs()
+
+        # 纯根目录（只有子文件夹、没有直接照片）时：给子文件夹封面加载也挂上进度条！
+        if not warmup_list:
+            if not filtered_dirs:
+                self.page_stack.setCurrentIndex(0)
+                return
+            self.warmup_total = len(filtered_dirs)
+            self.warmup_finished_count = 0
+            self._warmup_done_fired = False
+            self._provisional_pending = set()
+            self.lbl_loading_title.setText("📁 正在加载子文件夹封面与缓存...")
+            self.progress_loading.setValue(0)
+            self.lbl_loading_detail.setText(f"封面就绪: 0 / {self.warmup_total} (0%)")
+            self.page_stack.setCurrentIndex(1)
+            self.btn_open.setEnabled(False)
+
+            cover_pool = QThreadPool.globalInstance()
+            cover_pool.setMaxThreadCount(min(6, os.cpu_count() or 4))
+            for sd in filtered_dirs:
+                sd_cache = self._resolve_folder_cache_dir(Path(sd))
+                c_task = FolderCoverTask(sd, sd_cache)
+                c_task.setAutoDelete(False)
+                self._live_thumb_tasks.add(c_task)
+                c_task.signals.loaded.connect(self._on_single_thumb_cached)
+                c_task.signals.task_done.connect(self._on_single_task_done)
+                c_task.signals.task_done.connect(lambda p, t=c_task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
+                cover_pool.start(c_task)
             return
 
+        # 既有子文件夹又有照片时，子文件夹封面静默后台跑（迁移也在后台，不卡主线程）
+        if filtered_dirs:
+            cover_pool = QThreadPool.globalInstance()
+            for sd in filtered_dirs:
+                sd_cache = self._resolve_folder_cache_dir(Path(sd))
+                c_task = FolderCoverTask(sd, sd_cache)
+                c_task.setAutoDelete(False)
+                self._live_thumb_tasks.add(c_task)
+                c_task.signals.loaded.connect(self._on_single_thumb_cached)
+                c_task.signals.task_done.connect(lambda p, t=c_task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
+                cover_pool.start(c_task)
         # 统计已有多少张图命中 .cache：超过一半已缓存就直接展示画廊后台秒贴，不再卡进度条
         cached_hits = 0
-        for fp in self.photos:
+        for fp in warmup_list:
             try:
                 mt = os.path.getmtime(fp)
                 ck = hashlib.md5(f"{fp}_{mt}".encode("utf-8")).hexdigest()
-                if (self.active_cache_dir / f"{ck}.jpg").exists():
+                if (get_thumbs_dir(self.active_cache_dir) / f"{ck}.jpg").exists():
                     cached_hits += 1
             except OSError:
                 pass
-        has_warm_cache = cached_hits > 0 and cached_hits >= (len(self.photos) // 2)
+        has_warm_cache = cached_hits > 0 and cached_hits >= (len(warmup_list) // 2)
 
-        self.warmup_total = len(self.photos)
+        self.warmup_total = len(warmup_list)
         self.warmup_finished_count = 0
         self._warmup_done_fired = False
-        _crashlog(f"[album] load_folder {p} 共{len(self.photos)}张 (命中缓存{cached_hits}张)")
+        _crashlog(f"[album] load_folder {p} 共{len(warmup_list)}张 (命中缓存{cached_hits}张)")
 
         if has_warm_cache:
-            self.page_stack.setCurrentIndex(0)
+            cur_sort = self.combo_sort.currentData()
+            if cur_sort == "character":
+                self._enter_character_mode()
+            elif cur_sort == "map":
+                self._enter_map_mode()
+            elif cur_sort == "timeline":
+                self._enter_timeline_mode()
+            else:
+                self.page_stack.setCurrentIndex(0)
             self.btn_open.setEnabled(True)
         else:
             self.progress_loading.setValue(0)
@@ -5909,7 +6536,7 @@ class AlbumPageWidget(QWidget):
         # 【对象存续保险】QRunnable 默认 autoDelete，C++ 跑完就析构；Python 侧无引用又会被 GC——
         # 两边抢一个对象就是随机 access violation。挂引用 + 手动管生命周期，done 后才释放。
         self._live_thumb_tasks = set()
-        for photo_path in self.photos:
+        for photo_path in warmup_list:
             skip_meta = photo_path in valid_meta_paths
             task = ThumbnailTask(photo_path, self.active_cache_dir, provisional_ok=True, skip_meta=skip_meta)
             task.setAutoDelete(False)
@@ -5924,7 +6551,7 @@ class AlbumPageWidget(QWidget):
     def _load_ratings_cache(self, cache_dir: Path) -> dict:
         if not cache_dir:
             return {}
-        rf = cache_dir / "ratings_cache.json"
+        rf = get_meta_dir(cache_dir) / "ratings_cache.json"
         if not rf.exists():
             return {}
         try:
@@ -5936,7 +6563,7 @@ class AlbumPageWidget(QWidget):
     def _save_ratings_cache(self):
         if not self.active_cache_dir:
             return
-        rf = self.active_cache_dir / "ratings_cache.json"
+        rf = get_meta_dir(self.active_cache_dir) / "ratings_cache.json"
         payload = {}
         for fp in (self._all_jpgs + self._all_raws):
             if fp in self.ratings:
@@ -5989,31 +6616,785 @@ class AlbumPageWidget(QWidget):
             self._warmup_done_fired = True
             _crashlog(f"[album] 预热完成，待升级 {len(self._provisional_pending)} 张")
             self._save_ratings_cache()
-            self.page_stack.setCurrentIndex(0)
             self.btn_open.setEnabled(True)
-            self._rebuild_photo_list()   # 打星全部就位，统一刷新排序与统计
-            self.gallery.viewport().update()
-            self._start_thumb_upgrade_pass()   # JPG 高清缩略图后台渐进补齐
+            self._rebuild_photo_list()
+            cur_sort = self.combo_sort.currentData()
+            if cur_sort == "map":
+                self._enter_map_mode()
+            elif cur_sort == "character":
+                self._enter_character_mode()
+            elif cur_sort == "timeline":
+                self._enter_timeline_mode()
+            else:
+                self.page_stack.setCurrentIndex(0)
+                self.gallery.viewport().update()
+            self._start_thumb_upgrade_pass()
             if self.photos:
                 self.sig_selection_changed.emit(self.photos[0], 0, len(self.photos))
+
+    def _on_ai_faces_clicked(self):
+        pool = list(self._all_jpgs) + [p for p in self._all_raws if p not in self._all_jpgs]
+        if not pool:
+            return
+        if self._face_worker is not None and self._face_worker.isRunning():
+            return
+        self.btn_ai_faces.setEnabled(False)
+        self.btn_ai_faces.setText("⏳ 聚类中...")
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(True)
+
+        cache_dir = self.active_cache_dir
+        source_dir = self.current_dir
+        self._face_job_id += 1
+        job_id = self._face_job_id
+        worker = FaceClusterWorker(pool, cache_dir)
+        self._face_worker = worker
+        worker.sig_progress.connect(
+            lambda done, tot, jid=job_id: self._on_face_progress(done, tot, jid)
+        )
+        worker.sig_finished.connect(
+            lambda data, w=worker, jid=job_id, cache=cache_dir, source=source_dir:
+            self._on_faces_finished(data, w, jid, cache, source)
+        )
+        worker.start()
+
+    def _on_face_progress(self, done: int, total: int, job_id: int):
+        if job_id != self._face_job_id:
+            return
+        self.lbl_stats.setText(f"🧑‍🤝‍🧑 人脸聚类中: {done} / {total} 组...")
+
+    def _on_faces_finished(
+        self, data: dict, worker, job_id: int, cache_dir: Path, source_dir: str
+    ):
+        """仅接收仍属于当前文件夹的任务结果，并自动保存到该文件夹缓存。"""
+        if job_id != self._face_job_id or worker is not self._face_worker:
+            return
+        if cache_dir != self.active_cache_dir:
+            return
+        try:
+            if Path(source_dir).resolve() != Path(self.current_dir).resolve():
+                return
+        except OSError:
+            return
+
+        clusters = data.get("clusters", [])
+        photo_people = data.get("photo_people", {})
+        self.face_clusters = list(clusters) if isinstance(clusters, list) else []
+        self.photo_people = dict(photo_people) if isinstance(photo_people, dict) else {}
+        self.active_person_id = None
+        save_face_cache(
+            cache_dir,
+            {"clusters": self.face_clusters, "photo_people": self.photo_people},
+        )
+        if hasattr(self, "character_view"):
+            self.character_view.selected_pid = None
+            self.character_view.set_clusters(self._get_active_clusters())
+        self.btn_ai_faces.setEnabled(True)
+        self.btn_ai_faces.setText("🧑‍🤝‍🧑 人物聚类")
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(False)
+        self._rebuild_face_bar()
+        self._rebuild_photo_list()
+        self.gallery.viewport().update()
+
+    def _rebuild_face_bar(self):
+        if not hasattr(self, "btn_back_to_chars"):
+            return
+        if self.active_person_id:
+            name_map = {c["id"]: c["name"] for c in self.face_clusters}
+            pname = name_map.get(self.active_person_id, "角色")
+            self.btn_back_to_chars.setText(f"← 角色墙 ({pname})")
+            self.btn_back_to_chars.setVisible(True)
+        else:
+            self.btn_back_to_chars.setVisible(False)
+
+    def _back_to_character_wall(self):
+        self.active_person_id = None
+        self._rebuild_face_bar()
+        idx = self.combo_sort.findData("character")
+        if idx >= 0:
+            self.combo_sort.setCurrentIndex(idx)
+
+    def _select_person_filter(self, person_id: str | None):
+        self.active_person_id = person_id
+        self._rebuild_face_bar()
+        self._rebuild_photo_list()
+        if self.combo_sort.currentData() == "map":
+            self._enter_map_mode()
+        else:
+            self.gallery.viewport().update()
+
+    def _rename_person_cluster(self, person_id: str, new_name: str):
+        new_name = new_name.strip()
+        if not new_name:
+            return
+        for cl in self.face_clusters:
+            if cl["id"] == person_id:
+                cl["name"] = new_name
+                break
+        save_face_cache(self.active_cache_dir, {"clusters": self.face_clusters, "photo_people": self.photo_people})
+        if hasattr(self, "character_view"):
+            self.character_view.set_clusters(self._get_active_clusters())
+        self._rebuild_face_bar()
+
+    def _on_ai_classify_clicked(self):
+        pool = list(self._all_jpgs) + [p for p in self._all_raws if p not in self._all_jpgs]
+        if not pool:
+            return
+        if self._classify_worker is not None and self._classify_worker.isRunning():
+            return
+        self.btn_ai_classify.setEnabled(False)
+        self.btn_ai_classify.setText("⏳ 分类中...")
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(True)
+
+        self._classify_worker = ClassifyWorker(pool, self.active_cache_dir)
+        self._classify_worker.sig_item_done.connect(self._on_classify_item_done)
+        self._classify_worker.sig_progress.connect(
+            lambda done, tot: self.lbl_stats.setText(f"🤖 AI 基础分类中: {done} / {tot}...")
+        )
+        self._classify_worker.sig_finished.connect(self._on_classify_finished)
+        self._classify_worker.start()
+
+    def _on_classify_item_done(self, fp: str, cat: str):
+        self.categories[fp] = cat
+
+    def _on_classify_finished(self, results: dict):
+        self.categories.update(results)
+        self.gallery.delegate.categories = self.categories
+        face_data = load_face_cache(self.active_cache_dir)
+        self.face_clusters = face_data.get("clusters", [])
+        self.photo_people = face_data.get("photo_people", {})
+        self.active_person_id = None
+        self._rebuild_face_bar()
+        self.btn_ai_classify.setEnabled(True)
+        self.btn_ai_classify.setText("🏷️ AI 分类")
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(False)
+        self._rebuild_photo_list()
+        self.gallery.viewport().update()
+
+    def _on_burst_group_toggled(self, checked: bool):
+        self._rebuild_photo_list()
+        self.gallery.viewport().update()
+
+    def _on_burst_right_clicked(self, cover_path: str, card_rect: QRect):
+        group_photos = self.gallery.delegate.burst_groups.get(cover_path)
+        if not group_photos or len(group_photos) < 2:
+            return
+
+        # 把卡片在画廊 viewport 里的局部坐标，精确映射到主窗体叠加坐标系
+        host = self.window() if self.window() is not None else self
+        top_left = self.gallery.viewport().mapTo(host, card_rect.topLeft())
+        origin_rect = QRectF(top_left.x(), top_left.y(), card_rect.width(), card_rect.height())
+
+        overlay = BurstFlyoutOverlay(
+            host,
+            group_photos=group_photos,
+            origin_rect=origin_rect,
+            thumb_cache=self.gallery.delegate.thumb_cache,
+            selected_set=self.gallery.delegate.selected_set,
+            is_selection_mode=self.gallery.delegate.is_selection_mode,
+        )
+        overlay.setGeometry(host.rect())
+        overlay.sig_selection_changed.connect(self._on_flyout_selection_sync)
+        overlay.sig_open_photo.connect(lambda p, g, ov=overlay: (ov.close(), self._open_photo_from_burst(p, g)))
+        self._active_burst_overlay = overlay
+
+    def _on_flyout_selection_sync(self):
+        self._on_selection_updated()
+        self.gallery.viewport().update()
+
+    def _open_photo_from_burst(self, photo_path: str, group_photos: list[str]):
+        if photo_path in group_photos:
+            photo_idx = group_photos.index(photo_path)
+            is_checked = photo_path in self.gallery.delegate.selected_set
+            full_list = getattr(self, "_ungrouped_photos", self.photos)
+            self.photo_viewer.load_context(
+                photo_idx, group_photos,
+                thumb_cache=self.gallery.delegate.thumb_cache,
+                is_marked=is_checked,
+                burst_group_photos=group_photos,
+                full_photo_list=full_list
+            )
+            self.row1_widget.setVisible(False)
+            self.row2_gallery_box.setVisible(False)
+            self.row2_viewer_box.setVisible(True)
+            self.page_stack.setCurrentIndex(2)
+            self.photo_viewer.setFocus()
+            self.sig_viewer_active.emit(True)
 
     def _on_sort_or_filter_changed(self):
         settings = QSettings("AnicropGeeks", "AnicropStudio")
         settings.setValue("album_format_mode", self.combo_format.currentData())
-        settings.setValue("album_sort_mode", self.combo_sort.currentData())
-        settings.setValue("album_filter_mode", self.combo_filter.currentData())
+        if hasattr(self, "combo_date"):
+            settings.setValue("album_date_filter", self.combo_date.currentData())
+        sort_mode = self.combo_sort.currentData()
+        if sort_mode not in ("map", "character", "timeline"):
+            settings.setValue("album_sort_mode", sort_mode)
+        settings.setValue("album_filter_mode", getattr(self, "star_filter_mode", "all"))
+        self._normalize_active_person_for_mode()
         self._rebuild_photo_list()
-        self.gallery.viewport().update()
+        if sort_mode == "map":
+            self._enter_map_mode()
+        elif sort_mode == "character":
+            self._enter_character_mode()
+        elif sort_mode == "timeline":
+            self._enter_timeline_mode()
+        else:
+            if self.page_stack.currentIndex() in (3, 4, 5):
+                self.page_stack.setCurrentIndex(0)
+            self.gallery.viewport().update()
+
+    def _on_locations_updated(self, loc_map: dict):
+        self.photo_locations.update(loc_map)
+        if hasattr(self, "edit_search") and self.edit_search.text().strip():
+            prev_pool = list(getattr(self, "_ungrouped_photos", self.photos))
+            self._rebuild_photo_list()
+            new_pool = list(getattr(self, "_ungrouped_photos", self.photos))
+            if new_pool != prev_pool:
+                if self.combo_sort.currentData() == "map":
+                    self._enter_map_mode()
+                else:
+                    self.gallery.viewport().update()
+
+    def _set_all_cat_checkboxes(self, checked: bool):
+        for cb in self.cat_checkboxes.values():
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+        self._on_cat_checkbox_changed()
+
+    def _on_star_filter_selected(self, mode_val: str):
+        self.star_filter_mode = mode_val
+        QSettings("AnicropGeeks", "AnicropStudio").setValue("album_filter_mode", mode_val)
+        self._refresh_filter_btn_text()
+        self._rebuild_photo_list()
+        if self.combo_sort.currentData() == "map":
+            self._enter_map_mode()
+        else:
+            self.gallery.viewport().update()
+
+    def _refresh_filter_btn_text(self):
+        if not hasattr(self, "btn_filter_menu"):
+            return
+        star_txt = {"all": "全部照片", "rated": "⭐ 已打星", "unrated": "未打星"}.get(getattr(self, "star_filter_mode", "all"), "全部照片")
+        checked_cnt = sum(1 for cb in self.cat_checkboxes.values() if cb.isChecked()) if hasattr(self, "cat_checkboxes") else 0
+        tot_cnt = len(self.cat_checkboxes) if hasattr(self, "cat_checkboxes") else 0
+        if tot_cnt > 0 and checked_cnt < tot_cnt:
+            if getattr(self, "star_filter_mode", "all") == "all":
+                self.btn_filter_menu.setText(f"筛选: {checked_cnt}/{tot_cnt} 类 ▾")
+            else:
+                self.btn_filter_menu.setText(f"{star_txt} · {checked_cnt}类 ▾")
+        else:
+            self.btn_filter_menu.setText(f"{star_txt} ▾")
+
+    def _on_cat_checkbox_changed(self):
+        self._refresh_filter_btn_text()
+        self._rebuild_photo_list()
+        if self.combo_sort.currentData() == "map":
+            self._enter_map_mode()
+        else:
+            self.gallery.viewport().update()
+
+    @staticmethod
+    def _map_cat_bucket(cat: str) -> str:
+        if not cat:
+            return "other"
+        if cat in ("人像", "多人") or cat.startswith("人像("):
+            return "person"
+        if cat == "风景":
+            return "landscape"
+        if cat == "飞鸟":
+            return "bird"
+        if cat.startswith("动物"):
+            return "animal"
+        if cat in ("建筑/街景", "夜景", "交通/街拍"):
+            return "urban"
+        if cat.startswith("美食"):
+            return "food"
+        if cat.startswith("物品") or cat == "摄影器材":
+            return "item"
+        if cat == "屏幕/截图":
+            return "screen"
+        return "other"
 
     def _on_search_changed(self):
         self._rebuild_photo_list()
+        cur_sort = self.combo_sort.currentData()
+        if cur_sort == "map":
+            self._enter_map_mode()
+        elif cur_sort == "timeline":
+            self._enter_timeline_mode()
+        else:
+            self.gallery.viewport().update()
+
+    def _passes_date_filter(self, path_str: str) -> bool:
+        mode = self.combo_date.currentData() if hasattr(self, "combo_date") else "all"
+        if not mode or mode == "all":
+            return True
+        try:
+            st = os.stat(path_str)
+            ts = min(st.st_ctime, st.st_mtime)
+        except OSError:
+            return True
+        now = time.time()
+        if mode == "30d":
+            return ts >= now - 30 * 86400
+        if mode == "90d":
+            return ts >= now - 90 * 86400
+        if mode == "1y":
+            return ts >= now - 365 * 86400
+        if mode.startswith("year_"):
+            try:
+                return datetime.fromtimestamp(ts).year == int(mode[5:])
+            except Exception:
+                return True
+        return True
+
+    def _get_filtered_subdirs(self) -> list[str]:
+        return [d for d in self._sub_dirs if self._passes_date_filter(d)]
+
+    def _get_active_pool(self) -> list[str]:
+        """获取当前格式 + 日期筛选器下的真实活跃照片列表（根目录选中角色时自动聚合子目录）"""
+        fmt_mode = self.combo_format.currentData() if hasattr(self, 'combo_format') else "jpg"
+        if fmt_mode == "raw":
+            pool = list(self._all_raws)
+        elif fmt_mode == "all":
+            pool = list(self._all_jpgs) + [p for p in self._all_raws if p not in self._all_jpgs]
+        else:
+            pool = list(self._all_jpgs)
+
+        if self._sub_dirs and getattr(self, "active_person_id", None) and getattr(self, "_root_agg_photos", None):
+            extra = [p for p in self._root_agg_photos if p not in pool]
+            if fmt_mode == "raw":
+                extra = [p for p in extra if is_raw_file(p)]
+            elif fmt_mode == "jpg":
+                extra = [p for p in extra if not is_raw_file(p)]
+            pool.extend(extra)
+
+        return [p for p in pool if self._passes_date_filter(p)]
+
+    def _collect_root_aggregated_map_data(self) -> tuple[list[str], dict, dict]:
+        """根目录地图模式：按日期筛选聚合所有子文件夹的照片、GPS 缓存与缩略图缓存路径"""
+        from map_view import load_gps_cache
+        fmt_mode = self.combo_format.currentData() if hasattr(self, 'combo_format') else "jpg"
+        allowed_exts = RAW_IMAGE_EXTS if fmt_mode == "raw" else ((VALID_IMAGE_EXTS | RAW_IMAGE_EXTS) if fmt_mode == "all" else VALID_IMAGE_EXTS)
+
+        photos = list(getattr(self, "_ungrouped_photos", self.photos))
+        merged_gps = {"files": {}, "geo": {}}
+        path_cache_dirs = {}
+
+        for sd in self._get_filtered_subdirs():
+            sd_path = Path(sd)
+            sd_cache = self._resolve_folder_cache_dir(sd_path)
+            migrate_legacy_cache(sd_cache)
+            sg = load_gps_cache(sd_cache)
+            merged_gps["files"].update(sg.get("files", {}))
+            merged_gps["geo"].update(sg.get("geo", {}))
+            try:
+                for f in sd_path.iterdir():
+                    if f.is_file() and f.suffix.lower() in allowed_exts:
+                        fp = str(f)
+                        if self._passes_date_filter(fp):
+                            photos.append(fp)
+                            path_cache_dirs[fp] = sd_cache
+            except Exception:
+                pass
+
+        return photos, merged_gps, path_cache_dirs
+
+    def _collect_root_aggregated_characters(self) -> tuple[list[dict], dict[str, list[str]], list[str]]:
+        """根目录角色模式：按日期筛选聚合所有子文件夹的 avatars/ai_face_cache.json"""
+        merged_clusters = {}   # key -> cluster dict
+        photo_people = {}
+        all_agg_photos = []
+        seen_photos = set()
+
+        # 收集当前目录 + 通过日期筛选的子目录缓存
+        sources = [("当前目录", self.active_cache_dir)]
+        for sd in self._get_filtered_subdirs():
+            sd_path = Path(sd)
+            sd_cache = self._resolve_folder_cache_dir(sd_path)
+            migrate_legacy_cache(sd_cache)
+            sources.append((sd_path.name, sd_cache))
+
+        for idx, (folder_label, cdir) in enumerate(sources):
+            if not cdir:
+                continue
+            fc = load_face_cache(cdir)
+            clusters = fc.get("clusters", [])
+            pmap = fc.get("photo_people", {})
+            if not clusters and not pmap:
+                continue
+
+            local_to_global = {}
+            for cl in clusters:
+                pid = cl.get("id", "")
+                pname = cl.get("name", "人物")
+                if pid == "person_others":
+                    g_pid = "person_others"
+                    g_name = "其他"
+                elif re.match(r"^人物 \d+$", pname):
+                    g_pid = f"sub_{idx}_{pid}"
+                    g_name = f"{pname} · {folder_label}" if idx > 0 else pname
+                else:
+                    # 同名自定义角色（如不同漫展都叫“流萤”）自动合并到同一头像下
+                    g_pid = f"named_{pname}"
+                    g_name = pname
+
+                local_to_global[pid] = g_pid
+                if g_pid not in merged_clusters:
+                    merged_clusters[g_pid] = {
+                        "id": g_pid,
+                        "name": g_name,
+                        "avatar_path": cl.get("avatar_path", ""),
+                        "count": 0,
+                    }
+                elif not merged_clusters[g_pid]["avatar_path"] and cl.get("avatar_path"):
+                    merged_clusters[g_pid]["avatar_path"] = cl["avatar_path"]
+
+            for fp, pids in pmap.items():
+                if not os.path.exists(fp):
+                    continue
+                if fp not in seen_photos:
+                    seen_photos.add(fp)
+                    all_agg_photos.append(fp)
+                mapped = []
+                for p in pids:
+                    gp = local_to_global.get(p, "person_others")
+                    if gp not in mapped:
+                        mapped.append(gp)
+                photo_people[fp] = mapped
+                for gp in mapped:
+                    if gp in merged_clusters:
+                        merged_clusters[gp]["count"] += 1
+
+        out_clusters = [c for c in merged_clusters.values() if c["id"] == "person_others" or c["count"] > 0]
+        out_clusters.sort(key=lambda c: (1 if c["id"] == "person_others" else 0, -c["count"]))
+        return out_clusters, photo_people, all_agg_photos
+
+    def _get_character_mode_state(self) -> tuple[list[dict], set[str]]:
+        """按当前格式统计角色；混合模式下同一组 JPG/RAW 只算一张。"""
+        active_pool = self._get_active_pool()
+        other_pids = {"person_others"}
+        if not self.face_clusters:
+            return [], other_pids
+
+        fmt_mode = self.combo_format.currentData() if hasattr(self, "combo_format") else "jpg"
+        count_unique_groups = fmt_mode == "all"
+        counts = {}
+        grouped_paths = {}
+        for fp in active_pool:
+            pids = self.photo_people.get(fp) or ["person_others"]
+            for pid in pids:
+                if count_unique_groups:
+                    grouped_paths.setdefault(pid, set()).add(get_photo_group_key(fp))
+                else:
+                    counts[pid] = counts.get(pid, 0) + 1
+        if count_unique_groups:
+            counts = {pid: len(keys) for pid, keys in grouped_paths.items()}
+
+        for cluster in self.face_clusters:
+            pid = cluster.get("id", "")
+            if pid != "person_others" and counts.get(pid, 0) < MIN_CHARACTER_PHOTO_COUNT:
+                other_pids.add(pid)
+
+        visible = []
+        other_name = "其他"
+        other_avatar = ""
+        for cluster in self.face_clusters:
+            pid = cluster.get("id", "")
+            if pid == "person_others":
+                other_name = cluster.get("name", "其他")
+                other_avatar = cluster.get("avatar_path", "")
+                continue
+            if pid in other_pids:
+                continue
+            item = dict(cluster)
+            item["count"] = counts.get(pid, 0)
+            visible.append(item)
+
+        other_pool = []
+        for fp in active_pool:
+            pids = self.photo_people.get(fp) or ["person_others"]
+            if any(pid in other_pids for pid in pids):
+                other_pool.append(fp)
+        if count_unique_groups:
+            other_count = len({get_photo_group_key(fp) for fp in other_pool})
+        else:
+            other_count = len(other_pool)
+        visible.append({
+            "id": "person_others",
+            "name": other_name,
+            "avatar_path": other_avatar,
+            "count": other_count,
+        })
+        return visible, other_pids
+
+    def _get_active_clusters(self) -> list[dict]:
+        return self._get_character_mode_state()[0]
+
+    def _normalize_active_person_for_mode(self):
+        """当前角色在新格式下不足阈值时，自动切换到“其他”照片列表。"""
+        if not self.active_person_id or self.active_person_id == "person_others":
+            return
+        _, other_pids = self._get_character_mode_state()
+        if self.active_person_id in other_pids:
+            self.active_person_id = "person_others"
+            self._rebuild_face_bar()
+
+    def _enter_character_mode(self):
+        self.row1_widget.setVisible(True)
+        self.row2_gallery_box.setVisible(True)
+        self.row2_viewer_box.setVisible(False)
+        if self._sub_dirs:
+            clusters, pmap, agg_photos = self._collect_root_aggregated_characters()
+            self.face_clusters = clusters
+            self.photo_people = pmap
+            self._root_agg_photos = agg_photos
+            self.character_view.set_clusters(clusters)
+            self.page_stack.setCurrentIndex(4)
+        else:
+            self.character_view.set_clusters(self._get_active_clusters())
+            self.page_stack.setCurrentIndex(4)
+            if not self.face_clusters:
+                self._on_ai_faces_clicked()
+
+    def _on_character_wall_selected(self, person_id: str):
+        self.active_person_id = person_id
+        self.combo_sort.blockSignals(True)
+        saved_sort = QSettings("AnicropGeeks", "AnicropStudio").value("album_sort_mode", "mtime_desc")
+        idx = self.combo_sort.findData(saved_sort)
+        self.combo_sort.setCurrentIndex(max(0, idx))
+        self.combo_sort.blockSignals(False)
+        self.page_stack.setCurrentIndex(0)
+        self._rebuild_face_bar()
+        self._rebuild_photo_list()
+        # 根目录选出跨文件夹角色照片后，后台补齐未加载的缩略图
+        if self._sub_dirs and self.photos:
+            pool = QThreadPool.globalInstance()
+            for fp in self.photos:
+                if fp not in self.gallery.delegate.thumb_cache:
+                    cdir = self._resolve_folder_cache_dir(Path(fp).parent)
+                    t = ThumbnailTask(fp, cdir, provisional_ok=True, skip_meta=True)
+                    t.setAutoDelete(False)
+                    self._live_thumb_tasks.add(t)
+                    t.signals.loaded.connect(self._on_single_thumb_cached)
+                    t.signals.task_done.connect(lambda p, task=t: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(task)))
+                    pool.start(t)
+        self.gallery.doItemsLayout()
         self.gallery.viewport().update()
+
+    def _on_drag_merge_characters(self, src_pid: str, dst_pid: str):
+        """拖拽头像松手：源角色并入目标角色，保留目标名称"""
+        if not src_pid or not dst_pid or src_pid == dst_pid:
+            return
+        if src_pid == "person_others" or dst_pid == "person_others":
+            return
+        name_map = {c["id"]: c["name"] for c in self.face_clusters}
+        target_name = name_map.get(dst_pid, "人物")
+        self.face_clusters, self.photo_people = merge_characters(
+            self.active_cache_dir,
+            self.face_clusters,
+            self.photo_people,
+            [dst_pid, src_pid],
+            target_name,
+        )
+        self.character_view.set_clusters(self._get_active_clusters())
+        self._rebuild_face_bar()
+        self._rebuild_photo_list()
+
+    def _on_drag_delete_character(self, src_pid: str):
+        """拖拽头像至「其他」松手：删除该角色并归入其他"""
+        if not src_pid or src_pid == "person_others":
+            return
+        self.face_clusters, self.photo_people = delete_characters(
+            self.active_cache_dir, self.face_clusters, self.photo_people, [src_pid]
+        )
+        self.character_view.set_clusters(self._get_active_clusters())
+        self._rebuild_face_bar()
+        self._rebuild_photo_list()
+
+    def _on_delete_chars_clicked(self):
+        if not self.face_clusters:
+            return
+        dlg = CharacterMultiPickerDialog(
+            self.face_clusters,
+            title="🗑️ 删除人物",
+            tip="点击要删除的人物头像（删除后名下照片将自动归入「其他」）：",
+            min_select=1,
+            confirm_text="确认删除",
+            parent=self,
+        )
+        if dlg.exec() == QDialog.Accepted and dlg.selected_pids:
+            self.face_clusters, self.photo_people = delete_characters(
+                self.active_cache_dir, self.face_clusters, self.photo_people, dlg.selected_pids
+            )
+            if self.active_person_id in dlg.selected_pids:
+                self.active_person_id = None
+            self._rebuild_face_bar()
+            self.character_view.set_clusters(self._get_active_clusters())
+            self._rebuild_photo_list()
+
+    def _on_merge_chars_clicked(self):
+        if len(self.face_clusters) < 2:
+            return
+        dlg = CharacterMultiPickerDialog(
+            self.face_clusters,
+            title="🔗 合并人物",
+            tip="点击选择 2 个及以上要合并成同一人的头像：",
+            min_select=2,
+            confirm_text="下一步：确认合并",
+            parent=self,
+        )
+        if dlg.exec() == QDialog.Accepted and len(dlg.selected_pids) >= 2:
+            from PySide6.QtWidgets import QInputDialog
+            name_map = {c["id"]: c["name"] for c in self.face_clusters}
+            default_name = name_map.get(dlg.selected_pids[0], "人物")
+            new_name, ok = QInputDialog.getText(self, "合并后角色名称", "输入合并后的角色 / Coser 名称:", text=default_name)
+            if ok and new_name.strip():
+                self.face_clusters, self.photo_people = merge_characters(
+                    self.active_cache_dir, self.face_clusters, self.photo_people, dlg.selected_pids, new_name.strip()
+                )
+                self._rebuild_face_bar()
+                self.character_view.set_clusters(self._get_active_clusters())
+                self._rebuild_photo_list()
+
+    def _on_reassign_char_clicked(self):
+        all_pool = list(self._all_jpgs) + [p for p in self._all_raws if p not in self._all_jpgs]
+        selected_list = [p for p in all_pool if p in self.gallery.delegate.selected_set]
+        if not selected_list:
+            return
+        dlg = CharacterPickerDialog(self.face_clusters, len(selected_list), self)
+        if dlg.exec() == QDialog.Accepted and dlg.selected_pid:
+            self.face_clusters, self.photo_people = reassign_photos_to_character(
+                self.active_cache_dir,
+                self.face_clusters,
+                self.photo_people,
+                selected_list,
+                dlg.selected_pid,
+                dlg.new_char_name,
+            )
+            self._rebuild_face_bar()
+            if hasattr(self, "character_view"):
+                self.character_view.set_clusters(self._get_active_clusters())
+            self._rebuild_photo_list()
+            self.gallery.viewport().update()
+
+    def _collect_timeline_folder_photos(self, folder_path_str: str) -> list[str]:
+        """时间轴钻入子文件夹时同步顶部格式与日期筛选；若筛选后为空则自动兜底展示全量照片"""
+        fmt_mode = self.combo_format.currentData() if hasattr(self, "combo_format") else "jpg"
+        allowed = RAW_IMAGE_EXTS if fmt_mode == "raw" else ((VALID_IMAGE_EXTS | RAW_IMAGE_EXTS) if fmt_mode == "all" else VALID_IMAGE_EXTS)
+        out = []
+        fallback_fmt = []
+        fallback_all = []
+        all_exts = VALID_IMAGE_EXTS | RAW_IMAGE_EXTS
+        try:
+            for entry in Path(folder_path_str).iterdir():
+                if not entry.is_file():
+                    continue
+                ext = entry.suffix.lower()
+                if ext not in all_exts:
+                    continue
+                fp = str(entry)
+                fallback_all.append(fp)
+                if ext in allowed:
+                    fallback_fmt.append(fp)
+                    if self._passes_date_filter(fp):
+                        out.append(fp)
+        except Exception:
+            pass
+        return out or fallback_fmt or fallback_all
+
+    def _on_timeline_folder_changed(self, folder_path: str):
+        self.edit_address.setText(folder_path or self.current_dir)
+
+    def _enter_timeline_mode(self):
+        self.row1_widget.setVisible(True)
+        self.row2_gallery_box.setVisible(True)
+        self.row2_viewer_box.setVisible(False)
+        self.page_stack.setCurrentIndex(5)
+        if self._sub_dirs:
+            self.timeline_view.load_folders(
+                self._get_filtered_subdirs(),
+                self.gallery.delegate.thumb_cache,
+                lambda p: self._resolve_folder_cache_dir(p),
+                photo_filter_fn=self._collect_timeline_folder_photos,
+            )
+        else:
+            photo_pool = getattr(self, "_ungrouped_photos", self.photos)
+            self.timeline_view.load_photos(
+                photo_pool, self.active_cache_dir, self.gallery.delegate.thumb_cache, from_folder_axis=False
+            )
+        self.timeline_view.setFocus()
+
+    def _on_timeline_open_photo(self, photo_path: str, photo_list: list):
+        if photo_path not in photo_list:
+            return
+        idx = photo_list.index(photo_path)
+        is_checked = photo_path in self.gallery.delegate.selected_set
+        self.photo_viewer.load_context(
+            idx, photo_list,
+            thumb_cache=self.gallery.delegate.thumb_cache,
+            is_marked=is_checked,
+            full_photo_list=photo_list,
+        )
+        self.row1_widget.setVisible(False)
+        self.row2_gallery_box.setVisible(False)
+        self.row2_viewer_box.setVisible(True)
+        self.page_stack.setCurrentIndex(2)
+        self.photo_viewer.setFocus()
+        self.sig_viewer_active.emit(True)
+
+    def _enter_map_mode(self):
+        self.row1_widget.setVisible(True)
+        self.row2_gallery_box.setVisible(True)
+        self.row2_viewer_box.setVisible(False)
+        self.page_stack.setCurrentIndex(3)
+        if self._sub_dirs:
+            photo_pool, merged_gps, path_cdirs = self._collect_root_aggregated_map_data()
+            self.map_view.load_photos(
+                photo_pool, self.gallery.delegate.thumb_cache, self.active_cache_dir,
+                extra_gps_cache=merged_gps, path_cache_dirs=path_cdirs
+            )
+        else:
+            photo_pool = getattr(self, "_ungrouped_photos", self.photos)
+            self.map_view.load_photos(photo_pool, self.gallery.delegate.thumb_cache, self.active_cache_dir)
+
+    def _on_map_open_photo(self, photo_path: str):
+        # 优先以地图当前加载的列表（含跨子目录全聚合照片）为上下文，杜绝根目录拦截
+        full_list = (
+            self.map_view._photo_list
+            if (hasattr(self, "map_view") and photo_path in getattr(self.map_view, "_photo_list", []))
+            else getattr(self, "_ungrouped_photos", self.photos)
+        )
+        if photo_path in full_list:
+            photo_idx = full_list.index(photo_path)
+            is_checked = photo_path in self.gallery.delegate.selected_set
+            active_cache = getattr(self.map_view, "_thumb_cache", self.gallery.delegate.thumb_cache)
+            self.photo_viewer.load_context(
+                photo_idx, full_list,
+                thumb_cache=active_cache,
+                is_marked=is_checked,
+                full_photo_list=full_list
+            )
+            self.row1_widget.setVisible(False)
+            self.row2_gallery_box.setVisible(False)
+            self.row2_viewer_box.setVisible(True)
+            self.page_stack.setCurrentIndex(2)
+            self.photo_viewer.setFocus()
+            self.sig_viewer_active.emit(True)
 
     def _rebuild_photo_list(self):
         """统一重建: 格式分流 -> 过滤 (打星/关键词搜索) -> 排序 (统一创建日期) -> 刷新模型与统计"""
         fmt_mode = self.combo_format.currentData() if hasattr(self, 'combo_format') else "jpg"
         sort_mode = self.combo_sort.currentData() if hasattr(self, 'combo_sort') else "mtime_desc"
-        filter_mode = self.combo_filter.currentData() if hasattr(self, 'combo_filter') else "all"
+        filter_mode = getattr(self, "star_filter_mode", "all")
 
         if fmt_mode == "raw":
             base_pool = list(self._all_raws)
@@ -6022,17 +7403,58 @@ class AlbumPageWidget(QWidget):
         else:
             base_pool = list(self._all_jpgs)
 
-        photos = list(base_pool)
+        photos = [p for p in base_pool if self._passes_date_filter(p)]
         if filter_mode == "rated":
             photos = [p for p in photos if self.ratings.get(p, 0) > 0]
         elif filter_mode == "unrated":
             photos = [p for p in photos if self.ratings.get(p, 0) <= 0]
+        if getattr(self, "active_person_id", None):
+            _, other_pids = self._get_character_mode_state()
+            if self.active_person_id in other_pids:
+                photos = [
+                    p for p in photos
+                    if any(
+                        pid in other_pids
+                        for pid in (self.photo_people.get(p) or ["person_others"])
+                    )
+                ]
+            else:
+                photos = [
+                    p for p in photos
+                    if self.active_person_id in (self.photo_people.get(p) or [])
+                ]
+        if hasattr(self, "cat_checkboxes") and self.cat_checkboxes:
+            checked_keys = {k for k, cb in self.cat_checkboxes.items() if cb.isChecked()}
+            if len(checked_keys) < len(self.cat_checkboxes):
+                photos = [p for p in photos if self._map_cat_bucket(self.categories.get(p, "")) in checked_keys]
+        elif filter_mode == "cat_food":
+            photos = [p for p in photos if self.categories.get(p, "").startswith("美食")]
+            '''
+            elif filter_mode == "cat_item":
+                photos = [p for p in photos if self.categories.get(p, "").startswith("物品")]
+            '''
+        elif filter_mode == "cat_item": 
+            photos = [p for p in photos if self.categories.get(p, "").startswith("物品") or self.categories.get(p, "") == "摄影器材"]
+        elif filter_mode == "cat_still":
+            photos = [p for p in photos if self.categories.get(p, "") in ("静物/其他", "未知")]
 
-        sub_dirs = list(self._sub_dirs)
+        sub_dirs = self._get_filtered_subdirs()
+        if self._sub_dirs and getattr(self, "active_person_id", None):
+            sub_dirs = []
         kw = self.edit_search.text().strip().lower() if hasattr(self, 'edit_search') else ""
         if kw:
             sub_dirs = [d for d in sub_dirs if kw in Path(d).name.lower()]
-            photos = [p for p in photos if kw in Path(p).name.lower()]
+            loc_map = getattr(self, "photo_locations", {})
+            cat_map = getattr(self, "categories", {})
+            id_to_name = {c["id"]: c["name"].lower() for c in getattr(self, "face_clusters", [])}
+            people_map = getattr(self, "photo_people", {})
+            photos = [
+                p for p in photos
+                if (kw in Path(p).name.lower())
+                or (kw in loc_map.get(p, "").lower())
+                or (kw in cat_map.get(p, "").lower())
+                or any(kw in id_to_name.get(pid, "") for pid in people_map.get(p, []))
+            ]
 
         def _ctime(p):
             try:
@@ -6065,8 +7487,17 @@ class AlbumPageWidget(QWidget):
             sub_dirs.sort(key=_nat_key)
             photos.sort(key=_nat_key)
 
-        self.photos = photos
-        all_items = [(d, True) for d in sub_dirs] + [(f, False) for f in photos]
+        self._ungrouped_photos = list(photos)
+        
+        if hasattr(self, "btn_burst_group") and self.btn_burst_group.isChecked():
+            display_photos, burst_map = group_burst_photos(photos, self.gallery.delegate.thumb_cache, None, "reject")
+            self.gallery.delegate.burst_groups = burst_map
+        else:
+            display_photos = photos
+            self.gallery.delegate.burst_groups = {}
+
+        self.photos = display_photos
+        all_items = [(d, True) for d in sub_dirs] + [(f, False) for f in display_photos]
         self.model.set_items(all_items)
 
         total_jpg = len(self._all_jpgs)
@@ -6093,35 +7524,66 @@ class AlbumPageWidget(QWidget):
 
         if is_dir:
             self.load_folder(target_path, record_history=True)
+            return
+
+        full_list = getattr(self, "_ungrouped_photos", self.photos)
+        burst_group = self.gallery.delegate.burst_groups.get(target_path)
+
+        if burst_group and len(burst_group) > 1:
+            # 对着连拍双击：自动进第一张，并挂载全卷作为穿透开关储备
+            first_photo = burst_group[0]
+            is_checked = first_photo in self.gallery.delegate.selected_set
+            self.photo_viewer.load_context(
+                0, burst_group,
+                thumb_cache=self.gallery.delegate.thumb_cache,
+                is_marked=is_checked,
+                burst_group_photos=burst_group,
+                full_photo_list=full_list
+            )
         else:
-            if target_path in self.photos:
-                photo_idx = self.photos.index(target_path)
-                is_checked = target_path in self.gallery.delegate.selected_set
-                self.photo_viewer.load_context(
-                    photo_idx, self.photos, 
-                    thumb_cache=self.gallery.delegate.thumb_cache, 
-                    is_marked=is_checked
-                )
-                self.row1_widget.setVisible(False)           # 隐藏第一行物理地址栏
-                self.row2_gallery_box.setVisible(False)     # 隐藏画廊选择/排序/统计
-                self.row2_viewer_box.setVisible(True)       # 显示大图检视器顶部栏
-                self.page_stack.setCurrentIndex(2)
-                self.photo_viewer.setFocus()
-                self.sig_viewer_active.emit(True)
+            photo_idx = full_list.index(target_path) if target_path in full_list else 0
+            is_checked = target_path in self.gallery.delegate.selected_set
+            self.photo_viewer.load_context(
+                photo_idx, full_list,
+                thumb_cache=self.gallery.delegate.thumb_cache,
+                is_marked=is_checked,
+                full_photo_list=full_list
+            )
+
+        self.row1_widget.setVisible(False)
+        self.row2_gallery_box.setVisible(False)
+        self.row2_viewer_box.setVisible(True)
+        self.page_stack.setCurrentIndex(2)
+        self.photo_viewer.setFocus()
+        self.sig_viewer_active.emit(True)
 
     def _on_viewer_back(self, return_index: int):
-        self.row1_widget.setVisible(True)            # 恢复物理地址栏
-        self.row2_gallery_box.setVisible(True)      # 恢复画廊工具栏
-        self.row2_viewer_box.setVisible(False)      # 隐藏检视器顶部栏
+        self.row1_widget.setVisible(True)
+        self.row2_gallery_box.setVisible(True)
+        self.row2_viewer_box.setVisible(False)
+        if self.combo_sort.currentData() == "timeline":
+            cur_p = self.photo_viewer.get_active_path()
+            if cur_p:
+                self.timeline_view.sync_photo_path(cur_p)
+            self.page_stack.setCurrentIndex(5)
+            self.timeline_view.setFocus()
+            self.sig_viewer_active.emit(False)
+            return
         self.page_stack.setCurrentIndex(0)
-
         self.sig_viewer_active.emit(False)
 
-        if 0 <= return_index < len(self.photos):
-            photo_path = self.photos[return_index]
+        # 精确反查当前正在看的照片（如果属于某连拍堆则定位到其封面卡）
+        target_p = self.photo_viewer.get_active_path()
+        if not target_p and 0 <= return_index < len(self.photo_viewer.photo_list):
+            target_p = self.photo_viewer.photo_list[return_index]
+        if target_p:
+            for cov, grp in self.gallery.delegate.burst_groups.items():
+                if target_p in grp:
+                    target_p = cov
+                    break
             for r in range(self.model.rowCount()):
                 p, is_dir = self.model.get_item(r)
-                if p == photo_path and not is_dir:
+                if p == target_p and not is_dir:
                     model_index = self.model.index(r, 0)
                     self.gallery.setCurrentIndex(model_index)
                     self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
@@ -6219,6 +7681,13 @@ class DarkroomPageWidget(QWidget):
         b_layout.addWidget(self.btn_back_to_album)
 
         self.btn_remove_mode = QPushButton("🗑️ 批量移入废片篓")
+        self.btn_burst_group = QPushButton("📦 连拍分组")
+        self.btn_burst_group.setCheckable(True)
+        self.btn_burst_group.setChecked(True)
+        self.btn_burst_group.setToolTip("开启后按快门连拍自动聚类叠放；右击堆叠卡片炸开铺满屏幕；好片挑选/废片剔除时自动跑出连拍堆！")
+        self.btn_burst_group.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:checked { background-color: #0c4a6e; border-color: #38bdf8; color: #38bdf8; } QPushButton:hover { background-color: #3f3f46; }")
+        self.btn_burst_group.toggled.connect(self._refresh_darkroom_view)
+        b_layout.addWidget(self.btn_burst_group)
         self.btn_remove_mode.setStyleSheet("font-weight: bold; padding: 4px 10px;")
         self.btn_remove_mode.clicked.connect(self._toggle_remove_mode)
         b_layout.addWidget(self.btn_remove_mode)
@@ -6278,6 +7747,7 @@ class DarkroomPageWidget(QWidget):
         tool_capsule_l = QHBoxLayout(tool_capsule)
         tool_capsule_l.setContentsMargins(2, 2, 2, 2)
         tool_capsule_l.setSpacing(3)
+        tool_capsule_l.addWidget(self.photo_viewer.btn_burst_scope)
         tool_capsule_l.addWidget(self.photo_viewer.btn_eye_zoom)
         tool_capsule_l.addWidget(self.photo_viewer.btn_af_toggle)
         tool_capsule_l.addWidget(self.photo_viewer.btn_lock_viewport)
@@ -6305,6 +7775,7 @@ class DarkroomPageWidget(QWidget):
         self.gallery.sig_zoom_requested.connect(self._on_grid_zoom_step)
         self.gallery.sig_selection_state_changed.connect(self._refresh_darkroom_view)
         self.gallery.sig_card_badge_clicked.connect(self._on_badge_clicked)
+        self.gallery.sig_burst_right_clicked.connect(self._on_darkroom_burst_right_clicked)
         layout.addWidget(self.gallery, stretch=1)
 
         bottom_bar = QFrame()
@@ -6524,10 +7995,20 @@ class DarkroomPageWidget(QWidget):
             self.btn_clear_darkroom.setVisible(trash_cnt > 0)
         else:
             show_hidden = self.cb_show_hidden.isChecked()
-            if show_hidden:
-                self.visible_photos = list(self.all_darkroom_photos)
+            active_pool = list(self.all_darkroom_photos) if show_hidden else [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
+
+            if hasattr(self, "btn_burst_group") and self.btn_burst_group.isChecked():
+                display_photos, burst_map = group_burst_photos(
+                    active_pool, delegate.thumb_cache,
+                    hidden_set=delegate.hidden_set,
+                    cull_mode=self.cull_mode
+                )
+                delegate.burst_groups = burst_map
             else:
-                self.visible_photos = [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
+                display_photos = active_pool
+                delegate.burst_groups = {}
+
+            self.visible_photos = display_photos
 
             self.model.set_photos(self.visible_photos)
             total_count = len(self.all_darkroom_photos)
@@ -6679,7 +8160,7 @@ class DarkroomPageWidget(QWidget):
         file_path = self.visible_photos[row]
         delegate = self.gallery.delegate
 
-        # 核心：如果在废片篓视图，双击直接带入废片池进行大图复审！
+        # 废片篓视图复审
         if self.is_viewing_trash:
             active_list = list(self.trash_photos)
             cur_idx = active_list.index(file_path) if file_path in active_list else 0
@@ -6697,26 +8178,35 @@ class DarkroomPageWidget(QWidget):
             return
 
         show_unpicked_in_viewer = self.photo_viewer.cb_viewer_show_unpicked.isChecked()
-
         if show_unpicked_in_viewer:
-            active_list = list(self.all_darkroom_photos)
-            cur_idx = active_list.index(file_path) if file_path in active_list else 0
+            full_list = list(self.all_darkroom_photos)
         else:
-            active_list = [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
-            if file_path in active_list:
-                cur_idx = active_list.index(file_path)
-            else:
-                active_list = [file_path]
-                cur_idx = 0
+            full_list = [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
+            if not full_list:
+                full_list = [file_path]
 
-        is_marked = file_path in delegate.hidden_set
-        self.photo_viewer.load_context(
-            cur_idx, active_list, 
-            thumb_cache=delegate.thumb_cache, 
-            is_marked=is_marked
-        )
+        burst_group = delegate.burst_groups.get(file_path)
+        if burst_group and len(burst_group) > 1:
+            # 暗房对着连拍堆双击：直接进第一张，同时挂上暗房全卷作为穿透开关
+            first_photo = burst_group[0]
+            is_marked = first_photo in delegate.hidden_set
+            self.photo_viewer.load_context(
+                0, burst_group,
+                thumb_cache=delegate.thumb_cache,
+                is_marked=is_marked,
+                burst_group_photos=burst_group,
+                full_photo_list=full_list
+            )
+        else:
+            cur_idx = full_list.index(file_path) if file_path in full_list else 0
+            is_marked = file_path in delegate.hidden_set
+            self.photo_viewer.load_context(
+                cur_idx, full_list,
+                thumb_cache=delegate.thumb_cache,
+                is_marked=is_marked,
+                full_photo_list=full_list
+            )
 
-        # 【核心切换】隐藏画廊工具栏，点亮大图检视顶栏细轨（含返回键与胶囊）
         self.gallery_bar.setVisible(False)
         self.viewer_bar.setVisible(True)
         self.stack.setCurrentIndex(1)
@@ -6847,6 +8337,44 @@ class DarkroomPageWidget(QWidget):
 
         dlg = ExportSuccessDialog(res, self)
         dlg.exec()
+
+    def _on_darkroom_burst_right_clicked(self, cover_path: str, card_rect: QRect):
+        group_photos = self.gallery.delegate.burst_groups.get(cover_path)
+        if not group_photos or len(group_photos) < 2:
+            return
+
+        host = self.window() if self.window() is not None else self
+        top_left = self.gallery.viewport().mapTo(host, card_rect.topLeft())
+        origin_rect = QRectF(top_left.x(), top_left.y(), card_rect.width(), card_rect.height())
+
+        is_rm = self.gallery.delegate.is_remove_mode
+        overlay = BurstFlyoutOverlay(
+            host,
+            group_photos=group_photos,
+            origin_rect=origin_rect,
+            thumb_cache=self.gallery.delegate.thumb_cache,
+            selected_set=self.gallery.delegate.remove_set if is_rm else set(),
+            is_selection_mode=is_rm,
+        )
+        overlay.setGeometry(host.rect())
+        overlay.sig_selection_changed.connect(self._refresh_darkroom_view)
+        overlay.sig_open_photo.connect(lambda p, g, ov=overlay: (ov.close(), self._open_photo_from_darkroom_burst(p, g)))
+        self._active_dark_burst_overlay = overlay
+
+    def _open_photo_from_darkroom_burst(self, photo_path: str, group_photos: list[str]):
+        if photo_path in group_photos:
+            photo_idx = group_photos.index(photo_path)
+            is_marked = photo_path in self.gallery.delegate.hidden_set
+            self.photo_viewer.load_context(
+                photo_idx, group_photos,
+                thumb_cache=self.gallery.delegate.thumb_cache,
+                is_marked=is_marked
+            )
+            self.gallery_bar.setVisible(False)
+            self.viewer_bar.setVisible(True)
+            self.stack.setCurrentIndex(1)
+            self.sig_viewer_active.emit(True)
+            self.photo_viewer.setFocus()
 
 
 class RawGalleryPageWidget(AlbumPageWidget):

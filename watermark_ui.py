@@ -347,6 +347,38 @@ class WatermarkEngine:
         return None
 
     @classmethod
+    def measure_brand_logo_width(cls, painter: QPainter, brand: str, logo_w: float, logo_h: float, custom_path: str = "") -> float:
+        pix = cls.get_brand_logo_pixmap(brand, custom_path)
+        if pix and not pix.isNull():
+            sz = pix.size().scaled(int(logo_w), int(logo_h), Qt.KeepAspectRatio)
+            return float(sz.width())
+        dev = painter.device()
+        if brand == "LEICA":
+            return float(min(logo_w, logo_h) * 0.42 * 2)
+        if brand == "CANON":
+            f = QFont("Arial Black")
+            f.setPixelSize(max(10, int(logo_h * 0.70)))
+            f.setBold(True)
+            return float(QFontMetrics(f, dev).horizontalAdvance("Canon"))
+        if brand == "SONY":
+            f = QFont("Georgia")
+            f.setPixelSize(max(10, int(logo_h * 0.65)))
+            f.setBold(True)
+            return float(QFontMetrics(f, dev).horizontalAdvance("SONY"))
+        if brand == "NIKON":
+            f = QFont("Arial")
+            f.setPixelSize(max(10, int(logo_h * 0.70)))
+            f.setBold(True)
+            f.setItalic(True)
+            return float(QFontMetrics(f, dev).horizontalAdvance("Nikon"))
+        if brand == "FUJIFILM":
+            f = QFont("Arial Black")
+            f.setPixelSize(max(9, int(logo_h * 0.58)))
+            f.setBold(True)
+            return float(QFontMetrics(f, dev).horizontalAdvance("FUJIFILM"))
+        return 0.0
+
+    @classmethod
     def draw_brand_logo(cls, painter: QPainter, brand: str, rect: QRectF, is_dark: bool, custom_path: str = "") -> int:
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
@@ -437,14 +469,27 @@ class WatermarkEngine:
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
 
-        layers = 6
+        # 物理悬浮多层弥散阴影：10 层二次方非线性衰减 + 重力下移扩散，营造真实浮空 20mm 质感
+        layers = 10
+        blur_f = float(shadow_blur)
         for i in range(layers, 0, -1):
-            spread = (shadow_blur / float(layers)) * i
-            alpha = int(24 * (1.0 - i / float(layers + 1)))
+            ratio = i / float(layers)
+            spread = blur_f * (ratio ** 1.35)
+            # 二次方衰减透明度：内圈坚挺暗沉，外圈如丝般柔和弥散
+            alpha = int(38 * ((1.0 - ratio) ** 1.5))
+            if alpha <= 0:
+                continue
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(0, 0, 0, alpha))
-            shadow_rect = rect.adjusted(-spread * 0.6, spread * 0.2, spread * 0.6, spread * 1.1)
-            painter.drawRoundedRect(shadow_rect, radius + spread * 0.3, radius + spread * 0.3)
+            # 垂直重力偏移：下落距离略大于横向扩展，真实模拟垂直下照光照
+            shadow_rect = rect.adjusted(
+                -spread * 0.45,
+                spread * 0.25,
+                spread * 0.45,
+                spread * 1.15
+            )
+            shadow_radius = max(0.0, radius + spread * 0.25)
+            painter.drawRoundedRect(shadow_rect, shadow_radius, shadow_radius)
 
         painter.restore()
 
@@ -673,6 +718,9 @@ class WatermarkEngine:
                     pill_bg_hex = cfg.get("pill_bg_color", "#FFFFFF")
                     pill_txt_hex = cfg.get("pill_text_color", "#18181B")
                     pill_alpha_pct = cfg.get("pill_alpha", 75) / 100.0
+                    pill_radius_cfg = cfg.get("pill_corner_radius", 20)
+                    pill_radius = max(0.0, min(pill_h / 2.0, pill_radius_cfg * scale_k))
+                    scaled_border_w = max(1.0, border_w * scale_k) if border_w > 0 else 0.0
 
                     # 自动深度绑定 Liquid Glass 模式：只要是毛玻璃/透明底色或透光度 < 1.0 自动触发
                     is_liquid_mode = (bg_type in ("blur", "transparent")) or (pill_alpha_pct < 0.99)
@@ -685,45 +733,148 @@ class WatermarkEngine:
                         if is_liquid_mode:
                             # 1. 悬浮微发光外阴影
                             painter.setPen(Qt.NoPen)
-                            painter.setBrush(QColor(0, 0, 0, int(45 * (1.0 - pill_alpha_pct * 0.3))))
-                            painter.drawRoundedRect(pr.adjusted(-1, 2, 1, 4), 7, 7)
+                            painter.setBrush(QColor(0, 0, 0, int(52 * (1.0 - pill_alpha_pct * 0.3))))
+                            painter.drawRoundedRect(pr.adjusted(-1, 2, 1, 4), pill_radius + 1, pill_radius + 1)
 
                             # 2. 液体半透明透光底色 (由 pill_alpha 动态控制)
                             pill_base_col = QColor(pill_bg_hex)
                             pill_base_col.setAlpha(int(255 * pill_alpha_pct))
                             painter.setBrush(QBrush(pill_base_col))
 
-                            # 3. 苹果标志性 1px/2px 物理高光微边缘
-                            if border_w > 0:
+                            # 3. 苹果标志性物理高光微边缘
+                            if scaled_border_w > 0:
                                 if bg_type == "blur":
-                                    highlight_col = QColor(255, 255, 255, min(255, int(200 * pill_alpha_pct + 55)))
+                                    highlight_col = QColor(255, 255, 255, min(255, int(200 * pill_alpha_pct + 65)))
                                 else:
                                     highlight_col = QColor(border_hex)
-                                painter.setPen(QPen(highlight_col, float(border_w)))
+                                painter.setPen(QPen(highlight_col, scaled_border_w))
                             else:
                                 painter.setPen(Qt.NoPen)
-                            painter.drawRoundedRect(pr, 6, 6)
+                            painter.drawRoundedRect(pr, pill_radius, pill_radius)
                         else:
                             # 常规纯色实心卡片
-                            painter.setPen(QPen(QColor(border_hex), border_w) if border_w > 0 else Qt.NoPen)
+                            painter.setPen(QPen(QColor(border_hex), scaled_border_w) if scaled_border_w > 0 else Qt.NoPen)
                             painter.setBrush(QBrush(QColor(pill_bg_hex)))
-                            painter.drawRoundedRect(pr, 6, 6)
+                            painter.drawRoundedRect(pr, pill_radius, pill_radius)
+
+                        main_txt_col = QColor(pill_txt_hex)
+                        unit_col = QColor(main_txt_col)
+                        unit_col.setAlpha(220)
+                        txt_shadow_off = max(1.0, 1.2 * scale_k)
+                        use_txt_shadow = is_liquid_mode and (main_txt_col.lightness() > 150)
 
                         # 药丸数值 (大字加粗)
                         f_val = QFont("Segoe UI")
                         f_val.setPixelSize(max(8, int(pill_h * 0.38)))
                         f_val.setBold(True)
                         painter.setFont(f_val)
-                        painter.setPen(QColor(pill_txt_hex))
-                        painter.drawText(QRectF(px, pill_y + 2, pill_w, pill_h * 0.52), Qt.AlignCenter, val)
+                        val_rect = QRectF(px, pill_y + 2, pill_w, pill_h * 0.52)
+                        if use_txt_shadow:
+                            painter.setPen(QColor(0, 0, 0, 150))
+                            painter.drawText(val_rect.adjusted(txt_shadow_off, txt_shadow_off, txt_shadow_off, txt_shadow_off), Qt.AlignCenter, val)
+                        painter.setPen(main_txt_col)
+                        painter.drawText(val_rect, Qt.AlignCenter, val)
 
-                        # 药丸单位
+                        # 药丸单位 (高对比半粗体 + 随主色联动，彻底告别暗灰隐形)
                         f_unit = QFont("Segoe UI")
-                        f_unit.setPixelSize(max(6, int(pill_h * 0.25)))
+                        f_unit.setPixelSize(max(7, int(pill_h * 0.27)))
+                        f_unit.setWeight(QFont.DemiBold)
                         painter.setFont(f_unit)
-                        painter.setPen(QColor("#71717A") if not is_liquid_mode else QColor("#4B5563"))
-                        painter.drawText(QRectF(px, pill_y + pill_h * 0.50, pill_w, pill_h * 0.42), Qt.AlignCenter, unit)
+                        unit_rect = QRectF(px, pill_y + pill_h * 0.50, pill_w, pill_h * 0.42)
+                        if use_txt_shadow:
+                            painter.setPen(QColor(0, 0, 0, 150))
+                            painter.drawText(unit_rect.adjusted(txt_shadow_off, txt_shadow_off, txt_shadow_off, txt_shadow_off), Qt.AlignCenter, unit)
+                        painter.setPen(unit_col)
+                        painter.drawText(unit_rect, Qt.AlignCenter, unit)
                         painter.restore()
+
+            # ==========================================================
+            # 分支 B-1: 悬浮画框居中双行排版 (Row1: Logo + 相机名, Row2: 参数)
+            # ==========================================================
+
+            elif style_layout == "floating_center":
+                bottom_space = max(float(bar_h), float(canvas_h - (img_y + orig_h)))
+                row1_cy = bar_top + bottom_space * 0.35
+                row2_cy = bar_top + bottom_space * 0.67
+
+                # 1. Row1: Logo + 相机型号
+                show_logo = cfg.get("logo_show", True)
+                show_cam = cfg.get("camera_show", True)
+
+                logo_size_pct = cfg.get("logo_size", 62) / 100.0
+                logo_h = max(16, int(bar_h * 0.65 * logo_size_pct))
+                logo_w_max = int(logo_h * 2.8)
+                custom_p = cfg.get("logo_custom_path", "")
+                actual_logo_w = cls.measure_brand_logo_width(painter, brand, logo_w_max, logo_h, custom_p) if show_logo else 0.0
+
+                cam_tpl = cfg.get("camera_text", "{camera}")
+                cam_txt = (cam_tpl.replace("{brand}", brand)
+                                  .replace("{camera}", cam_str)
+                                  .replace("{lens}", lens_str)
+                                  .replace("{focal}", focal_str)
+                                  .replace("{aperture}", ap_str)
+                                  .replace("{shutter}", shutter_str)
+                                  .replace("{iso}", iso_str)
+                                  .replace("{date}", date_str)
+                                  .replace("|", "  |  ")).strip()
+                f_cam = QFont(cfg.get("camera_font", "Segoe UI"))
+                f_cam.setPixelSize(max(10, int(ref_dim * 0.02 * (cfg.get("camera_size", 22) / 14.0))))
+                f_cam.setBold(cfg.get("camera_bold", True))
+                painter.setFont(f_cam)
+                fm_cam = painter.fontMetrics()
+                cam_tw = float(fm_cam.horizontalAdvance(cam_txt)) if (show_cam and cam_txt) else 0.0
+
+                gap_r1 = max(14.0, ref_dim * 0.018) if (actual_logo_w > 0 and cam_tw > 0) else 0.0
+                total_r1_w = actual_logo_w + gap_r1 + cam_tw
+                start_r1_x = (canvas_w - total_r1_w) / 2.0
+
+                shadow_off = max(1.0, 1.5 * scale_k)
+
+                if show_logo and actual_logo_w > 0:
+                    l_ox = int(cfg.get("logo_offset_x", 0) * scale_k)
+                    l_oy = int(cfg.get("logo_offset_y", 0) * scale_k)
+                    logo_rect = QRectF(start_r1_x + l_ox, row1_cy - logo_h / 2.0 + l_oy, actual_logo_w, logo_h)
+                    cls.draw_brand_logo(painter, brand, logo_rect, is_dark_bg, custom_p)
+
+                if show_cam and cam_tw > 0:
+                    c_ox = int(cfg.get("camera_offset_x", 0) * scale_k)
+                    c_oy = int(cfg.get("camera_offset_y", 0) * scale_k)
+                    cam_x = start_r1_x + actual_logo_w + gap_r1 + c_ox
+                    cam_base_y = row1_cy + (fm_cam.ascent() - fm_cam.descent()) / 2.0 + c_oy
+                    if bg_type == "blur":
+                        painter.setPen(QColor(0, 0, 0, 180))
+                        painter.drawText(QPointF(cam_x + shadow_off, cam_base_y + shadow_off), cam_txt)
+                    painter.setPen(t_col)
+                    painter.drawText(QPointF(cam_x, cam_base_y), cam_txt)
+
+                # 2. Row2: 拍摄参数
+                if cfg.get("params_show", True):
+                    p_tpl = cfg.get("params_text", "{focal}  {aperture}  {shutter}  {iso}")
+                    p_txt = (p_tpl.replace("{brand}", brand)
+                                  .replace("{camera}", cam_str)
+                                  .replace("{lens}", lens_str)
+                                  .replace("{focal}", focal_str)
+                                  .replace("{aperture}", ap_str)
+                                  .replace("{shutter}", shutter_str)
+                                  .replace("{iso}", iso_str)
+                                  .replace("{date}", date_str)
+                                  .replace("|", "  |  ")).strip()
+                    if p_txt:
+                        f_p = QFont(cfg.get("params_font", "Segoe UI"))
+                        f_p.setPixelSize(max(9, int(ref_dim * 0.02 * (cfg.get("params_size", 15) / 14.0))))
+                        f_p.setBold(cfg.get("params_bold", True))
+                        painter.setFont(f_p)
+                        fm_p = painter.fontMetrics()
+                        p_tw = float(fm_p.horizontalAdvance(p_txt))
+                        p_ox = int(cfg.get("params_offset_x", 0) * scale_k)
+                        p_oy = int(cfg.get("params_offset_y", 0) * scale_k)
+                        p_x = (canvas_w - p_tw) / 2.0 + p_ox
+                        p_base_y = row2_cy + (fm_p.ascent() - fm_p.descent()) / 2.0 + p_oy
+                        if bg_type == "blur":
+                            painter.setPen(QColor(0, 0, 0, 180))
+                            painter.drawText(QPointF(p_x + shadow_off, p_base_y + shadow_off), p_txt)
+                        painter.setPen(sub_col)
+                        painter.drawText(QPointF(p_x, p_base_y), p_txt)
 
             # ==========================================================
             # 分支 B: 5 大独立图层系统 (适用于你的 4 套定制预设)
@@ -881,6 +1032,7 @@ class BatchWatermarkWorker(QThread):
 # ==============================================================================
 class WatermarkPageWidget(QWidget):
     OFFICIAL_PRESETS = {
+        # ==================== 1. 通用预设 ====================
         "classic_white_bar": {
             "name": "⭐ 经典白底 (双侧对齐)",
             "image_rotation": 0,
@@ -904,6 +1056,13 @@ class WatermarkPageWidget(QWidget):
             "logo_size": 75,
             "logo_offset_x": 0,
             "logo_offset_y": 0,
+            "pill_alpha": 75,
+            "pill_corner_radius": 6,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
             "camera_show": True,
             "camera_text": "{camera}",
             "camera_align": "left",
@@ -937,6 +1096,69 @@ class WatermarkPageWidget(QWidget):
             "date_offset_x": 0,
             "date_offset_y": -13
         },
+        "floating_acrylic": {
+            "name": "🪐 悬浮画框 (暗黑浮空弥散流)",
+            "image_rotation": 0,
+            "canvas_rotation": 0,
+            "frame_mode": "surround",
+            "style_layout": "floating_center",
+            "ratio_mode": "free",
+            "bar_height_ratio": 15,
+            "padding_h_ratio": 5,
+            "padding_v_ratio": 5,
+            "corner_radius": 28,
+            "shadow_blur": 55,
+            "bg_type": "blur",
+            "bg_color": "#000000",
+            "text_color": "#FFFFFF",
+            "blur_strength": 75,
+            "mask_alpha": 48,
+            "logo_show": True,
+            "logo_align": "center",
+            "logo_custom_path": "",
+            "logo_size": 62,
+            "logo_offset_x": 0,
+            "logo_offset_y": 0,
+            "pill_alpha": 75,
+            "pill_corner_radius": 6,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
+            "camera_show": True,
+            "camera_text": "{camera}",
+            "camera_align": "center",
+            "camera_font": "Segoe UI",
+            "camera_bold": True,
+            "camera_size": 22,
+            "camera_offset_x": 0,
+            "camera_offset_y": 0,
+            "lens_show": False,
+            "lens_text": "{lens}",
+            "lens_align": "center",
+            "lens_font": "Segoe UI",
+            "lens_bold": False,
+            "lens_size": 11,
+            "lens_offset_x": 0,
+            "lens_offset_y": 0,
+            "params_show": True,
+            "params_text": "{focal}  {aperture}  {shutter}  {iso}",
+            "params_align": "center",
+            "params_font": "Segoe UI",
+            "params_bold": True,
+            "params_size": 15,
+            "params_offset_x": 0,
+            "params_offset_y": 0,
+            "date_show": False,
+            "date_text": "{date}",
+            "date_align": "center",
+            "date_font": "Segoe UI",
+            "date_bold": False,
+            "date_size": 10,
+            "date_offset_x": 0,
+            "date_offset_y": 0
+        },
         "pill_white": {
             "name": "💊 药丸纯白 (小红书展签胶囊)",
             "image_rotation": 0,
@@ -961,6 +1183,7 @@ class WatermarkPageWidget(QWidget):
             "logo_offset_x": 0,
             "logo_offset_y": 0,
             "pill_alpha": 100,
+            "pill_corner_radius": 20,
             "pill_size_scale": 100,
             "pill_border_width": 2,
             "pill_border_color": "#D4D4D8",
@@ -1009,25 +1232,26 @@ class WatermarkPageWidget(QWidget):
             "bar_height_ratio": 14,
             "padding_h_ratio": 5,
             "padding_v_ratio": 5,
-            "corner_radius": 0,
-            "shadow_blur": 0,
+            "corner_radius": 24,
+            "shadow_blur": 50,
             "bg_type": "blur",
             "bg_color": "#FFFFFF",
-            "text_color": "#18181B",
-            "blur_strength": 35,
-            "mask_alpha": 20,
+            "text_color": "#FFFFFF",
+            "blur_strength": 55,
+            "mask_alpha": 36,
             "logo_show": False,
             "logo_align": "center",
             "logo_custom_path": "",
             "logo_size": 75,
             "logo_offset_x": 0,
             "logo_offset_y": 0,
-            "pill_alpha": 29,
+            "pill_alpha": 10,
+            "pill_corner_radius": 20,
             "pill_size_scale": 100,
             "pill_border_width": 2,
             "pill_border_color": "#D4D4D8",
             "pill_bg_color": "#FFFFFF",
-            "pill_text_color": "#18181B",
+            "pill_text_color": "#FFFFFF",
             "camera_show": False,
             "camera_text": "{brand}  |  {camera}",
             "camera_align": "center",
@@ -1061,62 +1285,8 @@ class WatermarkPageWidget(QWidget):
             "date_offset_x": 0,
             "date_offset_y": 0
         },
-        "poster_white_2_3": {
-            "name": "🖼️ 竖屏海报 (2:3 官方展台)",
-            "image_rotation": 0,
-            "canvas_rotation": 0,
-            "frame_mode": "surround",
-            "style_layout": "standard",
-            "ratio_mode": "2:3",
-            "bar_height_ratio": 13,
-            "padding_h_ratio": 4,
-            "padding_v_ratio": 4,
-            "corner_radius": 0,
-            "shadow_blur": 0,
-            "bg_type": "solid",
-            "bg_color": "#FFFFFF",
-            "text_color": "#000000",
-            "blur_strength": 35,
-            "mask_alpha": 20,
-            "logo_show": True,
-            "logo_align": "center",
-            "logo_custom_path": "",
-            "logo_size": 81,
-            "logo_offset_x": 0,
-            "logo_offset_y": -36,
-            "camera_show": True,
-            "camera_text": "{camera}",
-            "camera_align": "center",
-            "camera_font": "Segoe UI",
-            "camera_bold": True,
-            "camera_size": 29,
-            "camera_offset_x": 0,
-            "camera_offset_y": 105,
-            "lens_show": True,
-            "lens_text": "{lens}",
-            "lens_align": "center",
-            "lens_font": "Segoe UI",
-            "lens_bold": True,
-            "lens_size": 19,
-            "lens_offset_x": 0,
-            "lens_offset_y": 74,
-            "params_show": False,
-            "params_text": "{focal}  {aperture}  {shutter}  {iso}",
-            "params_align": "right",
-            "params_font": "Segoe UI",
-            "params_bold": True,
-            "params_size": 15,
-            "params_offset_x": 37,
-            "params_offset_y": -4,
-            "date_show": False,
-            "date_text": "{date}",
-            "date_align": "right",
-            "date_font": "Segoe UI",
-            "date_bold": True,
-            "date_size": 14,
-            "date_offset_x": 32,
-            "date_offset_y": 2
-        },
+
+        # ==================== 2. 横屏预设 ====================
         "blur_frame_3_2": {
             "name": "📸 透明画框 (3:2 弥散毛玻璃)",
             "image_rotation": 0,
@@ -1127,19 +1297,26 @@ class WatermarkPageWidget(QWidget):
             "bar_height_ratio": 13,
             "padding_h_ratio": 4,
             "padding_v_ratio": 4,
-            "corner_radius": 0,
-            "shadow_blur": 0,
+            "corner_radius": 24,
+            "shadow_blur": 50,
             "bg_type": "blur",
             "bg_color": "#FFFFFF",
             "text_color": "#FFFFFF",
-            "blur_strength": 35,
-            "mask_alpha": 20,
+            "blur_strength": 48,
+            "mask_alpha": 32,
             "logo_show": True,
             "logo_align": "center",
             "logo_custom_path": "",
             "logo_size": 81,
             "logo_offset_x": 0,
             "logo_offset_y": -11,
+            "pill_alpha": 75,
+            "pill_corner_radius": 20,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
             "camera_show": True,
             "camera_text": "{camera}",
             "camera_align": "center",
@@ -1173,8 +1350,73 @@ class WatermarkPageWidget(QWidget):
             "date_offset_x": 0,
             "date_offset_y": 0
         },
-        "blur_minimal_2_3": {
-            "name": "📱 透明竖屏 (2:3 锁屏流)",
+
+        # ==================== 3. 竖屏预设 ====================
+        "classic_portrait": {
+            "name": "📱 经典竖屏 (左下机型/右下参数)",
+            "image_rotation": 0,
+            "canvas_rotation": 0,
+            "frame_mode": "bottom_bar",
+            "style_layout": "standard",
+            "ratio_mode": "free",
+            "bar_height_ratio": 12,
+            "padding_h_ratio": 0,
+            "padding_v_ratio": 0,
+            "corner_radius": 0,
+            "shadow_blur": 0,
+            "bg_type": "solid",
+            "bg_color": "#FFFFFF",
+            "text_color": "#121214",
+            "blur_strength": 35,
+            "mask_alpha": 20,
+            "logo_show": True,
+            "logo_align": "left",
+            "logo_custom_path": "",
+            "logo_size": 75,
+            "logo_offset_x": 0,
+            "logo_offset_y": 0,
+            "pill_alpha": 75,
+            "pill_corner_radius": 6,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
+            "camera_show": True,
+            "camera_text": "{camera}",
+            "camera_align": "left",
+            "camera_font": "Segoe UI",
+            "camera_bold": True,
+            "camera_size": 18,
+            "camera_offset_x": 33,
+            "camera_offset_y": 17,
+            "lens_show": True,
+            "lens_text": "{lens}",
+            "lens_align": "left",
+            "lens_font": "Segoe UI",
+            "lens_bold": False,
+            "lens_size": 11,
+            "lens_offset_x": 33,
+            "lens_offset_y": -39,
+            "params_show": True,
+            "params_text": "{focal}  {aperture}  {shutter}  {iso}",
+            "params_align": "right",
+            "params_font": "Segoe UI",
+            "params_bold": True,
+            "params_size": 16,
+            "params_offset_x": 0,
+            "params_offset_y": 12,
+            "date_show": True,
+            "date_text": "{date}",
+            "date_align": "right",
+            "date_font": "Segoe UI",
+            "date_bold": False,
+            "date_size": 10,
+            "date_offset_x": 0,
+            "date_offset_y": -42
+        },
+        "poster_white_2_3": {
+            "name": "🖼️ 竖屏海报 (2:3 官方展台)",
             "image_rotation": 0,
             "canvas_rotation": 0,
             "frame_mode": "surround",
@@ -1185,17 +1427,87 @@ class WatermarkPageWidget(QWidget):
             "padding_v_ratio": 4,
             "corner_radius": 0,
             "shadow_blur": 0,
+            "bg_type": "solid",
+            "bg_color": "#FFFFFF",
+            "text_color": "#000000",
+            "blur_strength": 35,
+            "mask_alpha": 20,
+            "logo_show": True,
+            "logo_align": "center",
+            "logo_custom_path": "",
+            "logo_size": 81,
+            "logo_offset_x": 0,
+            "logo_offset_y": -36,
+            "pill_alpha": 75,
+            "pill_corner_radius": 6,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
+            "camera_show": True,
+            "camera_text": "{camera}",
+            "camera_align": "center",
+            "camera_font": "Segoe UI",
+            "camera_bold": True,
+            "camera_size": 29,
+            "camera_offset_x": 0,
+            "camera_offset_y": 105,
+            "lens_show": True,
+            "lens_text": "{lens}",
+            "lens_align": "center",
+            "lens_font": "Segoe UI",
+            "lens_bold": True,
+            "lens_size": 19,
+            "lens_offset_x": 0,
+            "lens_offset_y": 74,
+            "params_show": False,
+            "params_text": "{focal}  {aperture}  {shutter}  {iso}",
+            "params_align": "right",
+            "params_font": "Segoe UI",
+            "params_bold": True,
+            "params_size": 15,
+            "params_offset_x": 37,
+            "params_offset_y": -4,
+            "date_show": False,
+            "date_text": "{date}",
+            "date_align": "right",
+            "date_font": "Segoe UI",
+            "date_bold": True,
+            "date_size": 14,
+            "date_offset_x": 32,
+            "date_offset_y": 2
+        },
+        "blur_minimal_2_3": {
+            "name": "📱 透明竖屏 (2:3 锁屏流)",
+            "image_rotation": 0,
+            "canvas_rotation": 0,
+            "frame_mode": "surround",
+            "style_layout": "standard",
+            "ratio_mode": "2:3",
+            "bar_height_ratio": 13,
+            "padding_h_ratio": 4,
+            "padding_v_ratio": 4,
+            "corner_radius": 55,
+            "shadow_blur": 50,
             "bg_type": "blur",
             "bg_color": "#FFFFFF",
             "text_color": "#FFFFFF",
-            "blur_strength": 35,
-            "mask_alpha": 20,
+            "blur_strength": 48,
+            "mask_alpha": 32,
             "logo_show": True,
             "logo_align": "center",
             "logo_custom_path": "",
             "logo_size": 80,
             "logo_offset_x": 0,
             "logo_offset_y": -8,
+            "pill_alpha": 75,
+            "pill_corner_radius": 20,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
             "camera_show": True,
             "camera_text": "{camera}",
             "camera_align": "center",
@@ -1497,6 +1809,9 @@ class WatermarkPageWidget(QWidget):
         self.row_pill_scale = SliderInputRow("药丸整体缩放:", 50, 180, 100, "%")
         pill_v.addWidget(self.row_pill_scale)
 
+        self.row_pill_radius = SliderInputRow("药丸边角圆角:", 0, 100, 20, "px")
+        pill_v.addWidget(self.row_pill_radius)
+
         # 默认 2px 黄金边框粗细
         self.row_pill_border_w = SliderInputRow("药丸边框粗细:", 0, 6, 2, "px")
         pill_v.addWidget(self.row_pill_border_w)
@@ -1571,7 +1886,7 @@ class WatermarkPageWidget(QWidget):
             self.edit_logo_custom.textChanged, self.row_logo_size.valueChanged,
             self.row_logo_off_x.valueChanged, self.row_logo_off_y.valueChanged,
             # 药丸与透光度触发器
-            self.row_pill_alpha.valueChanged, self.row_pill_scale.valueChanged, self.row_pill_border_w.valueChanged,
+            self.row_pill_alpha.valueChanged, self.row_pill_scale.valueChanged, self.row_pill_radius.valueChanged, self.row_pill_border_w.valueChanged,
             self.color_pill_border.colorChanged, self.color_pill_bg.colorChanged, self.color_pill_txt.colorChanged
         ]
 
@@ -1649,6 +1964,11 @@ class WatermarkPageWidget(QWidget):
             "pill_alpha": self.row_pill_alpha.value(),
             "pill_size_scale": self.row_pill_scale.value(),
             "pill_border_width": self.row_pill_border_w.value(),
+            # 药丸配置
+            "pill_alpha": self.row_pill_alpha.value(),
+            "pill_size_scale": self.row_pill_scale.value(),
+            "pill_corner_radius": self.row_pill_radius.value(),
+            "pill_border_width": self.row_pill_border_w.value(),
             "pill_border_color": self.color_pill_border.colorHex(),
             "pill_bg_color": self.color_pill_bg.colorHex(),
             "pill_text_color": self.color_pill_txt.colorHex(),
@@ -1705,6 +2025,11 @@ class WatermarkPageWidget(QWidget):
         # 药丸配置恢复 (默认 2px 边框与 75% 透光度)
         self.row_pill_alpha.setValue(cfg.get("pill_alpha", 75))
         self.row_pill_scale.setValue(cfg.get("pill_size_scale", 100))
+        self.row_pill_border_w.setValue(cfg.get("pill_border_width", 2))
+        # 药丸配置恢复 (默认 2px 边框与 75% 透光度)
+        self.row_pill_alpha.setValue(cfg.get("pill_alpha", 75))
+        self.row_pill_scale.setValue(cfg.get("pill_size_scale", 100))
+        self.row_pill_radius.setValue(cfg.get("pill_corner_radius", 20))
         self.row_pill_border_w.setValue(cfg.get("pill_border_width", 2))
         self.color_pill_border.setColor(cfg.get("pill_border_color", "#D4D4D8"))
         self.color_pill_bg.setColor(cfg.get("pill_bg_color", "#FFFFFF"))
