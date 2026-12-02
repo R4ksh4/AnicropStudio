@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import (
-    QEasingCurve, QPointF, QRectF, QSettings, Qt, QTimer, Signal
+    QEasingCurve, QPointF, QRectF, QSettings, Qt, QThread, QTimer, Signal
 )
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QImage, QKeyEvent,
@@ -300,15 +300,15 @@ def extract_burst_metadata(file_path: str) -> BurstMetadata:
 _VISUAL_FP_CACHE: dict[str, tuple[np.ndarray, np.ndarray]] = {}
 
 
-def _compute_visual_fingerprint(file_path: str, thumb_pix: QPixmap | None):
-    """提取视觉指纹：(64位 dHash, 四周固定背景采样向量)"""
+def _compute_visual_fingerprint(file_path: str, thumb_pix: QPixmap | QImage | None):
+    """提取视觉指纹：(64位 dHash, 四周固定背景采样向量)，兼容主线程 QPixmap 与子线程 QImage"""
     if file_path in _VISUAL_FP_CACHE:
         return _VISUAL_FP_CACHE[file_path]
 
     if thumb_pix is None or thumb_pix.isNull():
         return None
 
-    img = thumb_pix.toImage()
+    img = thumb_pix if isinstance(thumb_pix, QImage) else thumb_pix.toImage()
 
     gray_9x8 = img.scaled(9, 8, Qt.IgnoreAspectRatio, Qt.FastTransformation).convertToFormat(QImage.Format_Grayscale8)
     buf_g = np.frombuffer(gray_9x8.bits(), dtype=np.uint8, count=gray_9x8.bytesPerLine() * 8)
@@ -383,10 +383,13 @@ def group_burst_photos(
     photos: list[str],
     thumb_cache: dict,
     hidden_set: set | None = None,
-    cull_mode: str = "reject"
+    cull_mode: str = "reject",
+    progress_cb=None,
+    cancel_cb=None,
+    qimg_cache: dict | None = None,
 ) -> tuple[list[str], dict[str, list[str]]]:
     """
-    四档聚类与两段式隔离引擎:
+    四档聚类与两段式隔离引擎 (支持后台线程进度汇报与安全中止):
     - hardware : 只认硬件连拍数据，单拍绝不合并
     - normal   : 硬件连拍优先隔离封组 + 残余散片 20s 视觉连续性独立判断
     - strict   : 硬件连拍优先隔离封组 + 残余散片 4s 严苛视觉连续性独立判断
@@ -415,21 +418,33 @@ def group_burst_photos(
 
     burst_groups: dict[str, list[str]] = {}
     member_to_cover: dict[str, str] = {}
+    img_source = qimg_cache if qimg_cache is not None else thumb_cache
 
     if len(candidate_photos) >= 2:
         level = get_burst_sensitivity()
-        timed = [(p, extract_burst_metadata(p)) for p in candidate_photos]
-        timed.sort(key=lambda x: (x[1].timestamp, x[0]))
+        total_n = len(candidate_photos)
+        total_steps = total_n * 2
+        timed = []
 
+        for idx, p in enumerate(candidate_photos):
+            if cancel_cb and cancel_cb():
+                return list(photos), {}
+            timed.append((p, extract_burst_metadata(p)))
+            if progress_cb and ((idx + 1) % 15 == 0 or (idx + 1) == total_n):
+                progress_cb(idx + 1, total_steps, f"正在解析快门时间与硬件连拍 ({idx + 1}/{total_n})...")
+
+        timed.sort(key=lambda x: (x[1].timestamp, x[0]))
         final_groups: list[list[str]] = []
 
         if level == "loose":
             cur_grp = [timed[0][0]]
             prev_meta = timed[0][1]
-            prev_fp = _compute_visual_fingerprint(timed[0][0], thumb_cache.get(timed[0][0]))
+            prev_fp = _compute_visual_fingerprint(timed[0][0], img_source.get(timed[0][0]))
 
-            for p, meta in timed[1:]:
-                fp = _compute_visual_fingerprint(p, thumb_cache.get(p))
+            for idx, (p, meta) in enumerate(timed[1:], 1):
+                if cancel_cb and cancel_cb():
+                    return list(photos), {}
+                fp = _compute_visual_fingerprint(p, img_source.get(p))
                 if _is_hardware_burst_pair(prev_meta, meta) or _are_visual_continuous(prev_meta, meta, prev_fp, fp, "loose"):
                     cur_grp.append(p)
                 else:
@@ -437,13 +452,16 @@ def group_burst_photos(
                     cur_grp = [p]
                 prev_meta = meta
                 prev_fp = fp
+                if progress_cb and ((idx + 1) % 15 == 0 or (idx + 1) == total_n):
+                    progress_cb(total_n + idx + 1, total_steps, f"正在聚类视觉特征 ({idx + 1}/{total_n})...")
             final_groups.append(cur_grp)
         else:
-            # hardware / normal / strict：两段式绝对隔离
             n = len(timed)
             hw_runs: list[tuple[int, int]] = []
             i = 0
             while i < n - 1:
+                if cancel_cb and cancel_cb():
+                    return list(photos), {}
                 if _is_hardware_burst_pair(timed[i][1], timed[i + 1][1]):
                     j = i + 1
                     while j < n - 1 and _is_hardware_burst_pair(timed[j][1], timed[j + 1][1]):
@@ -463,19 +481,31 @@ def group_burst_photos(
             if cursor < n:
                 segments.append((False, cursor, n))
 
+            processed = 0
             for is_locked, s_idx, e_idx in segments:
+                if cancel_cb and cancel_cb():
+                    return list(photos), {}
                 if is_locked:
                     final_groups.append([timed[k][0] for k in range(s_idx, e_idx)])
+                    processed += (e_idx - s_idx)
+                    if progress_cb:
+                        progress_cb(total_n + processed, total_steps, f"正在锁定硬件连拍段 ({processed}/{total_n})...")
                 elif level == "hardware":
                     for k in range(s_idx, e_idx):
                         final_groups.append([timed[k][0]])
+                    processed += (e_idx - s_idx)
+                    if progress_cb:
+                        progress_cb(total_n + processed, total_steps, f"正在整理硬件单拍 ({processed}/{total_n})...")
                 else:
                     cur_grp = [timed[s_idx][0]]
                     prev_meta = timed[s_idx][1]
-                    prev_fp = _compute_visual_fingerprint(timed[s_idx][0], thumb_cache.get(timed[s_idx][0]))
+                    prev_fp = _compute_visual_fingerprint(timed[s_idx][0], img_source.get(timed[s_idx][0]))
+                    processed += 1
                     for k in range(s_idx + 1, e_idx):
+                        if cancel_cb and cancel_cb():
+                            return list(photos), {}
                         p, meta = timed[k]
-                        fp = _compute_visual_fingerprint(p, thumb_cache.get(p))
+                        fp = _compute_visual_fingerprint(p, img_source.get(p))
                         if _are_visual_continuous(prev_meta, meta, prev_fp, fp, level):
                             cur_grp.append(p)
                         else:
@@ -483,6 +513,9 @@ def group_burst_photos(
                             cur_grp = [p]
                         prev_meta = meta
                         prev_fp = fp
+                        processed += 1
+                        if progress_cb and (processed % 15 == 0 or processed == total_n):
+                            progress_cb(total_n + processed, total_steps, f"正在聚类视觉特征 ({processed}/{total_n})...")
                     final_groups.append(cur_grp)
 
         for grp in final_groups:
@@ -504,7 +537,52 @@ def group_burst_photos(
                 seen.add(c)
                 display_covers.append(c)
 
+    if progress_cb:
+        progress_cb(1, 1, "连拍分组完成")
     return display_covers, burst_groups
+
+
+class BurstGroupWorker(QThread):
+    """后台异步连拍分组工作线程（彻底防止千张照片阻塞主界面）"""
+    sig_progress = Signal(int, int, str)
+    sig_finished = Signal(list, dict, bool)  # display_covers, burst_groups, canceled
+
+    def __init__(
+        self,
+        photos: list[str],
+        qimg_cache: dict,
+        hidden_set: set | None = None,
+        cull_mode: str = "reject",
+    ):
+        super().__init__()
+        self.photos = list(photos)
+        self.qimg_cache = dict(qimg_cache)
+        self.hidden_set = set(hidden_set) if hidden_set is not None else None
+        self.cull_mode = cull_mode
+        self._canceled = False
+
+    def cancel(self):
+        self._canceled = True
+
+    def run(self):
+        covers, bmap = group_burst_photos(
+            self.photos,
+            thumb_cache={},
+            hidden_set=self.hidden_set,
+            cull_mode=self.cull_mode,
+            progress_cb=lambda cur, tot, msg: self.sig_progress.emit(cur, tot, msg),
+            cancel_cb=lambda: self._canceled,
+            qimg_cache=self.qimg_cache,
+        )
+        self.sig_finished.emit(covers, bmap, self._canceled)
+
+
+def need_burst_async(photos: list[str]) -> bool:
+    """判断是否包含尚未进缓存的大批量照片，决定是否走后台进度条"""
+    if len(photos) < 20:
+        return False
+    uncached = sum(1 for p in photos if p not in _BURST_META_CACHE or p not in _VISUAL_FP_CACHE)
+    return uncached >= 15
 
 
 class BurstFlyoutOverlay(QWidget):
@@ -513,13 +591,16 @@ class BurstFlyoutOverlay(QWidget):
     sig_closed = Signal()
 
     def __init__(self, parent, group_photos: list[str], origin_rect: QRectF,
-                 thumb_cache: dict, selected_set: set, is_selection_mode: bool = False):
+                 thumb_cache: dict, selected_set: set, is_selection_mode: bool = False,
+                 cache_dir: Path | None = None):
         super().__init__(parent)
         self.group_photos = list(group_photos)
         self.origin_rect = QRectF(origin_rect)
         self.thumb_cache = thumb_cache
         self.selected_set = selected_set
         self.is_selection_mode = is_selection_mode
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        self._hd_tasks = set()
 
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
@@ -545,11 +626,68 @@ class BurstFlyoutOverlay(QWidget):
         self._anim_timer.timeout.connect(self._on_anim_tick)
 
         self.setGeometry(parent.rect())
+        self._ensure_hd_group_thumbs()
         self._recompute_layout()
         self.show()
         self.raise_()
         self.setFocus()
         self._anim_timer.start(16)
+
+    def _ensure_hd_group_thumbs(self):
+        """优先从 thumbs/ 磁盘缓存捞取 512px 高清缩略图；若仍为 <=200px EXIF 草图则高优重建"""
+        if not self.cache_dir:
+            return
+        import hashlib
+        from PySide6.QtCore import QThreadPool
+        from cache_layout import get_thumbs_dir
+        from album import ThumbnailTask
+
+        thumbs_dir = get_thumbs_dir(self.cache_dir)
+        pool = QThreadPool.globalInstance()
+
+        for fp in self.group_photos:
+            pix = self.thumb_cache.get(fp)
+            if pix is not None and not pix.isNull() and max(pix.width(), pix.height()) > 200:
+                continue
+
+            # 1. 先直接查 thumbs/ 磁盘里是否已经生成好 512px 高清缓存
+            loaded_from_disk = False
+            try:
+                mt = os.path.getmtime(fp)
+                ck = hashlib.md5(f"{fp}_{mt}".encode("utf-8")).hexdigest()
+                cf = thumbs_dir / f"{ck}.jpg"
+                if cf.exists():
+                    disk_pix = QPixmap(str(cf))
+                    if not disk_pix.isNull() and max(disk_pix.width(), disk_pix.height()) > 200:
+                        self.thumb_cache[fp] = disk_pix
+                        loaded_from_disk = True
+            except Exception:
+                pass
+
+            if loaded_from_disk or not os.path.exists(fp):
+                continue
+
+            # 2. 磁盘也还没有高清版：高优先级插队生成 512px 缩略图并实时刷上飞出卡片
+            t = ThumbnailTask(fp, self.cache_dir, target_size=512, provisional_ok=False, skip_meta=True)
+            t.setAutoDelete(False)
+            self._hd_tasks.add(t)
+            t.signals.loaded.connect(self._on_hd_thumb_loaded)
+            t.signals.task_done.connect(lambda _p, task=t: self._hd_tasks.discard(task))
+            pool.start(t, priority=2)
+
+    def _on_hd_thumb_loaded(self, fp: str, qimg: QImage):
+        if self._closing or qimg.isNull():
+            return
+        pix = QPixmap.fromImage(qimg)
+        self.thumb_cache[fp] = pix
+        if fp in self.group_photos and self._target_rects:
+            idx = self.group_photos.index(fp)
+            if 0 <= idx < len(self._baked_pixmaps):
+                cell_r = self._target_rects[idx]
+                max_iw = max(16, int(cell_r.width() - 8))
+                max_ih = max(16, int(cell_r.height() - 26))
+                self._baked_pixmaps[idx] = pix.scaled(max_iw, max_ih, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                self.update()
 
     def _recompute_layout(self):
         w, h = max(300, self.width()), max(240, self.height())

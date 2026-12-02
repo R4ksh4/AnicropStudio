@@ -179,6 +179,27 @@ def _walk_top_boxes(data: bytes):
         off += size
 
 
+def _fit_xmp_exact_len(orig_packet: bytes, new_packet: bytes) -> bytes | None:
+    """严格将新 XMP 包适配为与原 XMP 包 100% 绝对等长，确保绝不移动后续 mdat 偏移"""
+    orig_len = len(orig_packet)
+    if len(new_packet) == orig_len:
+        return new_packet
+
+    if len(new_packet) > orig_len:
+        # 尝试压掉原有末尾空白填充看能否塞进原空间
+        compact = re.sub(rb'[ \t\r\n]+(<\?xpacket end=)', rb'\1', new_packet)
+        if len(compact) > orig_len:
+            return None
+        new_packet = compact
+
+    pad_len = orig_len - len(new_packet)
+    end_marker = b'<?xpacket end='
+    pos = new_packet.rfind(end_marker)
+    if pos >= 0:
+        return new_packet[:pos] + (b' ' * pad_len) + new_packet[pos:]
+    return new_packet + (b' ' * pad_len)
+
+
 def _write_cr3(path: Path, rating: int) -> tuple[bool, str]:
     data = path.read_bytes()
     if len(data) < 16 or data[4:8] not in (b'ftyp', b'wide', b'moov', b'mdat', b'uuid', b'free'):
@@ -190,17 +211,14 @@ def _write_cr3(path: Path, rating: int) -> tuple[bool, str]:
             new_packet = _patch_packet(packet, rating)
             if new_packet is None:
                 new_packet = _minimal_packet(rating)
-            new_size = hdr + 16 + len(new_packet)
-            if hdr == 8:
-                new_box = new_size.to_bytes(4, 'big') + b'uuid' + XMP_UUID + new_packet
-            else:
-                new_box = (1).to_bytes(4, 'big') + b'uuid' + new_size.to_bytes(8, 'big') + XMP_UUID + new_packet
+            fitted = _fit_xmp_exact_len(packet, new_packet)
+            if fitted is None:
+                return False, "CR3 原有 XMP 填充空间不足，为防止偏移错位损坏生肉已中止写入"
+            # 严格等长原地替换：hdr、size、mdat 绝对偏移 1 字节不变！
+            new_box = data[off : off + hdr + 16] + fitted
             return _atomic_write(path, data[:off] + new_box + data[off + size:])
 
-    # 无 XMP 盒: 末尾追加一个顶层 uuid box (BMFF 顶层盒顺序无关，读取器可正常发现)
-    packet = _minimal_packet(rating)
-    box = (8 + 16 + len(packet)).to_bytes(4, 'big') + b'uuid' + XMP_UUID + packet
-    return _atomic_write(path, data + box)
+    return False, "该 CR3 未内置 XMP 填充区，为防止破坏 CTBO/mdat 结构不直接修改原片（导出时将自动伴生 .xmp）"
 
 def _write_arw(path: Path, rating: int) -> tuple[bool, str]:
     """
@@ -262,6 +280,68 @@ def _write_arw(path: Path, rating: int) -> tuple[bool, str]:
 
     return _atomic_write(path, bytes(data))
 
+def _write_rw2(path: Path, rating: int) -> tuple[bool, str]:
+    """
+    松下 RW2 (IIU\\x00) 零破坏原子打星引擎:
+    1. 若文件末尾或头部已存在 <x:xmpmeta>，执行 1:1 等长单字符覆写，不增减任何字节；
+    2. 若尚无 XMP，将最小 XMP 包与含 Tag 0x02BC 的新 IFD0 安全追加到 EOF，
+       并仅修改文件头 bytes[4:8] 指向新 IFD0——原有图像与元数据偏移 100% 保持不变！
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[:4] != b'IIU\x00':
+        return False, "不是有效的松下 RW2 容器结构"
+
+    # 1. 优先检查是否已嵌入 XMP（扫尾部 64KB + 头部 4MB）
+    tail_start = max(0, len(data) - 65536)
+    for region_start, region_end in ((tail_start, len(data)), (0, min(len(data), 4 * 1024 * 1024))):
+        xmp_idx = data.find(b'<x:xmpmeta', region_start, region_end)
+        if xmp_idx >= 0:
+            xmp_end = data.find(b'</x:xmpmeta>', xmp_idx, min(len(data), xmp_idx + 131072))
+            if xmp_end > 0:
+                xmp_chunk = bytes(data[xmp_idx : xmp_end + 12])
+                rating_b = str(rating).encode('ascii')
+                m_attr = re.search(rb'(xmp:Rating\s*=\s*")(\d)(")', xmp_chunk)
+                if m_attr:
+                    off = xmp_idx + m_attr.start(2)
+                    data[off : off + 1] = rating_b
+                    return _atomic_write(path, bytes(data))
+                m_elem = re.search(rb'(<xmp:Rating>)(\d)(</xmp:Rating>)', xmp_chunk)
+                if m_elem:
+                    off = xmp_idx + m_elem.start(2)
+                    data[off : off + 1] = rating_b
+                    return _atomic_write(path, bytes(data))
+
+    # 2. 尚无 XMP：EOF 无损追加 XMP + 重定向 IFD0 (挂 Tag 0x02BC)
+    ifd0_off = struct.unpack_from('<I', data, 4)[0]
+    if ifd0_off <= 0 or ifd0_off + 2 > len(data):
+        return False, "RW2 IFD0 偏移无效"
+    cnt = struct.unpack_from('<H', data, ifd0_off)[0]
+    if cnt <= 0 or cnt > 400 or ifd0_off + 2 + cnt * 12 + 4 > len(data):
+        return False, "RW2 IFD0 条目结构异常"
+
+    entries = [bytes(data[ifd0_off + 2 + i * 12 : ifd0_off + 2 + (i + 1) * 12]) for i in range(cnt)]
+    next_ifd = bytes(data[ifd0_off + 2 + cnt * 12 : ifd0_off + 2 + cnt * 12 + 4])
+
+    # 过滤掉可能存在的旧 0x02BC，再按 TIFF 规范按 Tag 升序插入新 0x02BC
+    entries = [e for e in entries if struct.unpack_from('<H', e, 0)[0] != 0x02BC]
+
+    pkt = _minimal_packet(rating)
+    if len(pkt) % 2 == 1:
+        pkt += b' '
+
+    xmp_off = len(data)
+    new_entry = struct.pack('<HHII', 0x02BC, 1, len(pkt), xmp_off)
+    entries.append(new_entry)
+    entries.sort(key=lambda e: struct.unpack_from('<H', e, 0)[0])
+
+    new_ifd0_off = xmp_off + len(pkt)
+    new_ifd0 = struct.pack('<H', len(entries)) + b''.join(entries) + next_ifd
+
+    data.extend(pkt)
+    data.extend(new_ifd0)
+    data[4:8] = struct.pack('<I', new_ifd0_off)
+
+    return _atomic_write(path, bytes(data))
 
 def write_photo_rating(file_path: str, rating: int) -> tuple[bool, str]:
     """
@@ -287,7 +367,9 @@ def write_photo_rating(file_path: str, rating: int) -> tuple[bool, str]:
             return _write_cr3(p, rating)
         if ext in ('.arw',):
             return _write_arw(p, rating)
-        return False, f"暂不支持向 {ext or '该格式'} 写入打星 (当前支持 JPG / CR3 / CR2 / ARW)"
+        if ext in ('.rw2',):
+            return _write_rw2(p, rating)
+        return False, f"暂不支持向 {ext or '该格式'} 写入打星 (当前支持 JPG / CR3 / CR2 / ARW / RW2)"
     except PermissionError:
         return False, "文件被占用或没有写入权限"
     except Exception as e:

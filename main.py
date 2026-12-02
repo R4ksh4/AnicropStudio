@@ -16,9 +16,12 @@ for p in sys.path:
 
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QSettings
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+SINGLE_INSTANCE_KEY = "AnicropStudio_SingleInstance_Pipe_v1"
 
 # 唯一全局版本号入口：以后发版只改这一行
-APP_VERSION = "Beta 6.0.0"
+APP_VERSION = "Beta 7.0.0"
 
 
 def handle_exception(exc_type, exc_value, exc_traceback):
@@ -93,11 +96,45 @@ def main():
         if os.path.exists(raw_arg):
             target_arg = os.path.abspath(raw_arg)
 
+    # 单实例检测：若 ACS 已启动，将目标路径转发给现有实例并退出当前重复进程
+    probe = QLocalSocket()
+    probe.connectToServer(SINGLE_INSTANCE_KEY)
+    if probe.waitForConnected(250):
+        payload = target_arg.encode("utf-8") if target_arg else b"__ACTIVATE__"
+        probe.write(payload)
+        probe.waitForBytesWritten(500)
+        probe.disconnectFromServer()
+        sys.exit(0)
+
     from ui import MainWindow
     window = MainWindow(initial_target=target_arg)
     if icon_path.exists():
         window.setWindowIcon(app_icon)
     window.show()
+
+    # 建立单实例监听管道，接收后续“打开方式”或重复启动信号
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    ipc_server = QLocalServer(app)
+    ipc_server.listen(SINGLE_INSTANCE_KEY)
+
+    def _on_new_instance_message():
+        conn = ipc_server.nextPendingConnection()
+        if not conn:
+            return
+        conn.waitForReadyRead(300)
+        raw_msg = bytes(conn.readAll()).decode("utf-8", errors="ignore").strip()
+        conn.deleteLater()
+
+        if window.isMinimized():
+            window.showNormal()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+        if raw_msg and raw_msg != "__ACTIVATE__" and os.path.exists(raw_msg):
+            window._handle_external_target(raw_msg)
+
+    ipc_server.newConnection.connect(_on_new_instance_message)
 
 
     # 首次启动才播 splash

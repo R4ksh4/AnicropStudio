@@ -11,6 +11,7 @@ from character_ui import (
 )
 
 from nikon_af import _nikon_af_core
+from panasonic_af import _panasonic_af_core, _panasonic_lens_from_tiff
 from raw_fusion import (
     is_rawpy_available, is_low_res_raw_preview, 
     get_raw_decode_mode, set_raw_decode_mode, AsyncRawFusionWorker,
@@ -43,7 +44,9 @@ from PySide6.QtCore import (
 )
 from focus_inspector import FocusInspector
 from rating_writer import write_photo_rating, _minimal_packet
-from burst_grouper import group_burst_photos, BurstFlyoutOverlay
+from burst_grouper import (
+    BurstFlyoutOverlay, BurstGroupWorker, group_burst_photos, need_burst_async
+)
 from timeline_view import TimelineCoverFlowWidget
 from cache_layout import get_meta_dir, get_thumbs_dir, migrate_legacy_cache
 from sony_af import extract_sony_af_points, _sony_af_core, _sony_af_from_jpeg_bytes
@@ -212,8 +215,38 @@ def _extract_sony_embedded_jpeg(data: bytes) -> bytes:
     return b""
 
 
+def _extract_rw2_embedded_jpeg(data: bytes) -> bytes:
+    """松下 RW2 (IIU\\x00) 定点解剖 IFD0 Tag 0x002E (JpgFromRaw)"""
+    if len(data) < 32 or data[:4] != b'IIU\x00':
+        return b""
+    try:
+        ifd0_off = struct.unpack('<I', data[4:8])[0]
+        if ifd0_off <= 0 or ifd0_off + 2 > len(data):
+            return b""
+        num = struct.unpack('<H', data[ifd0_off : ifd0_off + 2])[0]
+        if num <= 0 or ifd0_off + 2 + num * 12 > len(data):
+            return b""
+        for i in range(min(num, 200)):
+            ep = ifd0_off + 2 + i * 12
+            tag, ftype, count = struct.unpack('<HHI', data[ep : ep + 8])
+            if tag == 0x002E and count > 2048:
+                vo = struct.unpack('<I', data[ep + 8 : ep + 12])[0]
+                if vo + count <= len(data):
+                    cand = data[vo : vo + count]
+                    if cand.startswith(b'\xff\xd8'):
+                        return cand
+    except Exception:
+        pass
+    return b""
+
+
 def _scan_embedded_jpeg(data: bytes) -> bytes:
-    """【不解析 RAW】直接在二进制流中提取内嵌 JPEG。佳能 CR2 / 索尼 ARW 走硬件级定点解剖，其他走最长段扫描。"""
+    """【不解析 RAW】直接在二进制流中提取内嵌 JPEG。佳能 CR2 / 索尼 ARW / 松下 RW2 走硬件级定点解剖，其他走最长段扫描。"""
+    # 0. 优先定点解剖松下 RW2 (IIU\x00 -> IFD0 0x002E)
+    rw2_preview = _extract_rw2_embedded_jpeg(data)
+    if rw2_preview:
+        return rw2_preview
+
     # 1. 优先定点解剖佳能单反 CR2 (IFD0 0x0111 / 0x0117)
     cr2_preview = _extract_cr2_embedded_jpeg(data)
     if cr2_preview:
@@ -455,6 +488,10 @@ def _raw_bundle(file_path: str, light: bool = False) -> dict:
         bundle["embedded"] = embedded
 
         idx = data.find(b'<x:xmpmeta')
+        if idx < 0 and file_path.lower().endswith('.rw2'):
+            # RW2 打星将 XMP 追加在文件末尾，顺带扫尾部 64KB
+            tail_start = max(0, len(data) - 65536)
+            idx = data.find(b'<x:xmpmeta', tail_start)
         if idx >= 0:
             m = re.search(rb'xmp:Rating\s*=\s*"\s*(-?\d)\s*"', data[idx: idx + 65536]) or \
                 re.search(rb'<xmp:Rating>\s*(-?\d)\s*</xmp:Rating>', data[idx: idx + 65536])
@@ -501,7 +538,7 @@ def _raw_bundle(file_path: str, light: bool = False) -> dict:
                 pos = idx_sony + 8
 
         cands = list(_iter_raw_tiff_candidates(data))
-        is_tiff_raw = file_path.lower().endswith(('.arw', '.cr2', '.nef', '.dng'))
+        is_tiff_raw = file_path.lower().endswith(('.arw', '.cr2', '.nef', '.dng', '.rw2'))
         if is_tiff_raw:
             # 原生 TIFF 架构 (ARW/CR2/NEF/DNG): 容器 IFD0 记录真实物理陀螺仪方向
             c_orient = _orientation_from_candidates(cands)
@@ -522,6 +559,15 @@ def _raw_bundle(file_path: str, light: bool = False) -> dict:
         if file_path.lower().endswith('.cr3'):
             for payload, endian in _cr3_cmt_blocks(file_path):
                 _fill_exif_from_tiff(res, payload, endian)
+        if embedded and file_path.lower().endswith('.rw2'):
+            etiff_ex = _exif_tiff_block(embedded)
+            if etiff_ex is not None:
+                _fill_exif_from_tiff(res, etiff_ex, '<' if etiff_ex[:2] == b'II' else '>')
+                if res["lens"] == "未知镜头":
+                    plens = _panasonic_lens_from_tiff(etiff_ex)
+                    if plens:
+                        res["lens"] = plens
+
         if res["camera"] == "未知机身" or res["aperture"] == "--" or res["lens"] == "未知镜头":
             for tiff, endian in cands:
                 _fill_exif_from_tiff(res, tiff, endian)
@@ -541,6 +587,8 @@ def _raw_bundle(file_path: str, light: bool = False) -> dict:
                     boxes = _sony_af_core(etiff, '<' if etiff[:2] == b'II' else '>', o)
                 elif vendor == b'NIKON':
                     boxes = _nikon_af_core(etiff, '<' if etiff[:2] == b'II' else '>', o)
+                elif vendor == b'PANASONIC':
+                    boxes = _panasonic_af_core(etiff, '<' if etiff[:2] == b'II' else '>', o)
                 else:
                     boxes = _canon_af_core(etiff, '<' if etiff[:2] == b'II' else '>', o)
 
@@ -618,6 +666,323 @@ def raw_embedded_orientation(file_path: str, embedded: bytes = None, light: bool
         return int(_raw_bundle(file_path, light=light).get("orientation", 1)) or 1
     except Exception:
         return 1
+
+def _find_companion_jpg(src_path: Path) -> Path | None:
+    """寻找与 RAW 同名/同编号的现成原厂直出 JPG"""
+    # 1. 同级同名
+    for ext in ('.jpg', '.JPG', '.jpeg', '.JPEG'):
+        cand = src_path.with_suffix(ext)
+        if cand.exists() and cand.is_file():
+            return cand
+
+    # 2. 抹平相机前缀 (IMG_/_MG_/DSC)
+    stem_lower = src_path.stem.lower()
+    norm_num = stem_lower
+    for pfx in ("img_", "_mg_", "dsc0", "_dsc"):
+        if stem_lower.startswith(pfx):
+            norm_num = stem_lower[len(pfx):]
+            break
+
+    parent_dir = src_path.parent
+    if parent_dir.exists():
+        for f in parent_dir.iterdir():
+            if f.is_file() and f.suffix.lower() in ('.jpg', '.jpeg'):
+                f_low = f.stem.lower()
+                if f_low.endswith(norm_num):
+                    return f
+    return None
+
+
+def _build_exif_app1_from_info(exif_dict: dict) -> bytes:
+    """纯二进制合成标准 EXIF APP1 结构 (为没有内嵌 APP1 的纯 RAW 如 CR3 补全 EXIF)"""
+    endian = '<'
+    header = b'Exif\x00\x00II*\x00\x08\x00\x00\x00'
+
+    make_str = "Unknown"
+    model_str = exif_dict.get("camera", "Camera")
+    if " " in model_str:
+        make_str = model_str.split()[0]
+    lens_str = exif_dict.get("lens", "")
+    date_str = exif_dict.get("date", "").replace(".", ":")
+    if len(date_str) == 16:
+        date_str += ":00"
+
+    # 解析光圈
+    fnum = 0.0
+    try:
+        fnum = float(exif_dict.get("aperture", "").replace("f/", ""))
+    except Exception:
+        pass
+
+    # 解析快门
+    sh_num, sh_den = 0, 1
+    sh_str = exif_dict.get("shutter", "").replace("s", "")
+    try:
+        if "/" in sh_str:
+            p = sh_str.split("/")
+            sh_num, sh_den = int(p[0]), int(p[1])
+        elif sh_str and sh_str != "--":
+            fv = float(sh_str)
+            sh_num, sh_den = int(round(fv * 1000)), 1000
+    except Exception:
+        pass
+
+    # 解析 ISO
+    iso_val = 0
+    try:
+        iso_val = int(exif_dict.get("iso", "").replace("ISO", "").strip())
+    except Exception:
+        pass
+
+    # 解析焦距
+    focal_val = 0
+    try:
+        focal_val = int(exif_dict.get("focal", "").replace("mm", "").strip())
+    except Exception:
+        pass
+
+    # 组装 TIFF 条目
+    ifd0_entries = []
+    exif_entries = []
+    data_pool = bytearray()
+
+    def _add_str(tag, s):
+        raw = s.encode('utf-8') + b'\x00'
+        off = len(data_pool)
+        data_pool.extend(raw)
+        return (tag, 2, len(raw), off)
+
+    def _add_rational(tag, num, den):
+        off = len(data_pool)
+        data_pool.extend(struct.pack('<II', num, den))
+        return (tag, 5, 1, off)
+
+    # IFD0
+    ifd0_entries.append(_add_str(0x010F, make_str))
+    ifd0_entries.append(_add_str(0x0110, model_str))
+    ifd0_entries.append((0x0112, 3, 1, struct.pack('<H', 1) + b'\x00\x00'))  # Orientation = 1
+    if date_str:
+        ifd0_entries.append(_add_str(0x0132, date_str))
+
+    # ExifIFD
+    if fnum > 0:
+        exif_entries.append(_add_rational(0x829D, int(round(fnum * 10)), 10))
+    if sh_num > 0:
+        exif_entries.append(_add_rational(0x829A, sh_num, sh_den))
+    if iso_val > 0:
+        exif_entries.append((0x8827, 3, 1, struct.pack('<H', iso_val) + b'\x00\x00'))
+    if date_str:
+        exif_entries.append(_add_str(0x9003, date_str))
+    if focal_val > 0:
+        exif_entries.append(_add_rational(0x920A, focal_val, 1))
+    if lens_str and lens_str != "未知镜头":
+        exif_entries.append(_add_str(0xA434, lens_str))
+
+    # 布局计算
+    ifd0_count = len(ifd0_entries) + 1  # 额外加一个 0x8769 ExifIFD 指针
+    ifd0_size = 2 + ifd0_count * 12 + 4
+    exif_offset = 8 + ifd0_size
+
+    exif_count = len(exif_entries)
+    exif_size = 2 + exif_count * 12 + 4
+    pool_offset = exif_offset + exif_size
+
+    # 修正数据池偏移
+    ifd0_final = []
+    for tag, typ, cnt, val in ifd0_entries:
+        if typ in (2, 5):
+            val_off = pool_offset + val
+            ifd0_final.append(struct.pack('<HHI', tag, typ, cnt) + struct.pack('<I', val_off))
+        else:
+            ifd0_final.append(struct.pack('<HHI', tag, typ, cnt) + val)
+
+    ifd0_final.append(struct.pack('<HHI', 0x8769, 4, 1) + struct.pack('<I', exif_offset))
+
+    exif_final = []
+    for tag, typ, cnt, val in exif_entries:
+        if typ in (2, 5):
+            val_off = pool_offset + val
+            exif_final.append(struct.pack('<HHI', tag, typ, cnt) + struct.pack('<I', val_off))
+        else:
+            exif_final.append(struct.pack('<HHI', tag, typ, cnt) + val)
+
+    body = bytearray(header)
+    body.extend(struct.pack('<H', len(ifd0_final)))
+    for e in sorted(ifd0_final, key=lambda x: struct.unpack('<H', x[:2])[0]):
+        body.extend(e)
+    body.extend(b'\x00\x00\x00\x00')  # Next IFD = 0
+
+    body.extend(struct.pack('<H', len(exif_final)))
+    for e in sorted(exif_final, key=lambda x: struct.unpack('<H', x[:2])[0]):
+        body.extend(e)
+    body.extend(b'\x00\x00\x00\x00')
+
+    body.extend(data_pool)
+    app1_seg = b'\xff\xe1' + (len(body) + 2).to_bytes(2, 'big') + body
+    return app1_seg
+
+
+def _build_xmp_lens_segment(ex_info: dict, rating: int = 0) -> bytes:
+    """生成包含标准 aux:Lens 与 exifEX:LensModel 的 Adobe XMP APP1 段 (让 Windows/LR 秒认镜头)"""
+    lens = ex_info.get("lens", "")
+    cam = ex_info.get("camera", "")
+    make = cam.split()[0] if (" " in cam and not cam.startswith("未知")) else ""
+
+    attrs = []
+    if rating > 0:
+        attrs.append(f'xmp:Rating="{rating}"')
+    if make:
+        attrs.append(f'tiff:Make="{make}"')
+    if cam and cam != "未知机身":
+        attrs.append(f'tiff:Model="{cam}"')
+    if lens and lens != "未知镜头":
+        # 工业三保险：Windows、Lightroom、Photoshop 互通
+        attrs.append(f'aux:Lens="{lens}"')
+        attrs.append(f'aux:LensModel="{lens}"')
+        attrs.append(f'exifEX:LensModel="{lens}"')
+
+    ap = ex_info.get("aperture", "").replace("f/", "").strip()
+    if ap and ap != "--":
+        attrs.append(f'exif:FNumber="{ap}/1"')
+    sh = ex_info.get("shutter", "").replace("s", "").strip()
+    if sh and sh != "--":
+        if "/" in sh:
+            p = sh.split("/")
+            attrs.append(f'exif:ExposureTime="{p[0]}/{p[1]}"')
+        else:
+            attrs.append(f'exif:ExposureTime="{sh}/1"')
+    iso = ex_info.get("iso", "").replace("ISO", "").strip()
+    if iso and iso != "--":
+        attrs.append(f'exif:ISOSpeedRatings="{iso}"')
+    foc = ex_info.get("focal", "").replace("mm", "").strip()
+    if foc and foc != "--":
+        attrs.append(f'exif:FocalLength="{foc}/1"')
+    dt = ex_info.get("date", "").replace(".", "-")
+    if dt and dt != "--":
+        attrs.append(f'exif:DateTimeOriginal="{dt.replace(" ", "T")}"')
+
+    attr_str = ("\n    " + "\n    ".join(attrs)) if attrs else ""
+    xmp_text = (
+        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="AnicropStudio">\n'
+        ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '  <rdf:Description rdf:about=""\n'
+        '    xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n'
+        '    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"\n'
+        '    xmlns:exif="http://ns.adobe.com/exif/1.0/"\n'
+        '    xmlns:aux="http://ns.adobe.com/exif/1.0/aux/"\n'
+        '    xmlns:exifEX="http://cipa.jp/exif/1.0/"'
+        f'{attr_str}/>\n'
+        ' </rdf:RDF>\n'
+        '</x:xmpmeta>\n'
+        '<?xpacket end="w"?>'
+    )
+    payload = xmp_text.encode('utf-8')
+    body = b'http://ns.adobe.com/xap/1.0/\x00' + payload
+    return b'\xff\xe1' + (len(body) + 2).to_bytes(2, 'big') + body
+
+
+def _extract_jpeg_meta_segments(src_path: str) -> list[bytes]:
+    """提取源文件 APP1~APP15 元数据，自动补齐缺失的 0xA434 与 XMP aux:Lens 镜头信息"""
+    p = Path(src_path)
+    if not p.exists():
+        return []
+
+    companion = _find_companion_jpg(p)
+    target_scan_path = companion if (companion and companion != p) else p
+
+    raw_data = None
+    try:
+        ext = target_scan_path.suffix.lower()
+        if ext in RAW_IMAGE_EXTS:
+            raw_data = extract_raw_embedded_jpeg(str(target_scan_path))
+        else:
+            with open(target_scan_path, "rb") as f:
+                raw_data = f.read(4 * 1024 * 1024)
+    except Exception:
+        raw_data = None
+
+    segments = []
+    has_xmp = False
+    has_exif = False
+
+    if raw_data and len(raw_data) >= 4 and raw_data[:2] == b"\xff\xd8":
+        idx, n = 2, len(raw_data)
+        while idx < n - 4:
+            if raw_data[idx] != 0xFF:
+                break
+            marker = raw_data[idx + 1]
+            if marker in (0xD9, 0xDA):
+                break
+            length = int.from_bytes(raw_data[idx + 2 : idx + 4], "big")
+            seg_end = idx + 2 + length
+            if seg_end > n:
+                break
+            if 0xE1 <= marker <= 0xEF or marker == 0xFE:
+                seg = bytearray(raw_data[idx:seg_end])
+                if marker == 0xE1:
+                    if seg[4:10] == b"Exif\x00\x00":
+                        has_exif = True
+                        # 归正 Orientation 为 1
+                        if len(seg) > 18:
+                            tiff_off = 10
+                            en = "<" if seg[tiff_off : tiff_off + 2] == b"II" else (">" if seg[tiff_off : tiff_off + 2] == b"MM" else None)
+                            if en:
+                                try:
+                                    ifd0 = struct.unpack_from(en + "I", seg, tiff_off + 4)[0]
+                                    cnt = struct.unpack_from(en + "H", seg, tiff_off + ifd0)[0]
+                                    for i in range(min(cnt, 200)):
+                                        ep = tiff_off + ifd0 + 2 + i * 12
+                                        if ep + 12 > len(seg):
+                                            break
+                                        if struct.unpack_from(en + "H", seg, ep)[0] == 0x0112:
+                                            struct.pack_into(en + "H", seg, ep + 8, 1)
+                                            break
+                                except Exception:
+                                    pass
+                    elif b"http://ns.adobe.com/xap/1.0/" in seg:
+                        has_xmp = True
+                segments.append(bytes(seg))
+            idx = seg_end
+
+    ex_info = parse_photo_exif(str(src_path))
+    rating_val = parse_photo_rating(str(src_path))
+
+    # 1. 若没有 EXIF APP1（如纯 CR3），基于 ex_info 动态合成标准 EXIF
+    if not has_exif:
+        if ex_info and ex_info.get("camera") != "未知机身":
+            synth_app1 = _build_exif_app1_from_info(ex_info)
+            segments.insert(0, synth_app1)
+
+    # 2. 关键补齐：如果原图没有 XMP 段，或者原图没有把镜头写进 XMP，直接追加工业标准 XMP 段！
+    if not has_xmp and ex_info and ex_info.get("lens") and ex_info.get("lens") != "未知镜头":
+        xmp_seg = _build_xmp_lens_segment(ex_info, rating_val)
+        segments.append(xmp_seg)
+
+    return segments
+
+
+def save_qimage_with_exif(qimg: QImage, dst_path: str, src_path: str, quality: int = 95) -> bool:
+    """将 QImage 写入 JPG 并注入完整的 EXIF/XMP/镜头元数据"""
+    from PySide6.QtCore import QBuffer, QIODevice
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    if not qimg.save(buf, "JPG", quality):
+        return False
+    jpg_bytes = bytes(buf.data())
+    meta_segs = _extract_jpeg_meta_segments(src_path)
+    if meta_segs and jpg_bytes[:2] == b"\xff\xd8":
+        insert_pos = 2
+        if len(jpg_bytes) > 4 and jpg_bytes[2:4] == b"\xff\xe0":
+            app0_len = int.from_bytes(jpg_bytes[4:6], "big")
+            insert_pos = 2 + 2 + app0_len
+        jpg_bytes = jpg_bytes[:insert_pos] + b"".join(meta_segs) + jpg_bytes[insert_pos:]
+    try:
+        with open(dst_path, "wb") as f:
+            f.write(jpg_bytes)
+        return True
+    except Exception:
+        return False
 
 def load_photo_qimage(file_path: str, light: bool = False) -> QImage:
     """统一图片解码入口：RAW -> 提取内嵌 JPEG 预览（不解析 RAW）；普通图 -> QImageReader 原图解码。
@@ -813,11 +1178,15 @@ def _fill_exif_from_tiff(res: dict, tiff: bytes, endian: str) -> bool:
             res["camera"] = make
             contributed = True
 
-    if res["lens"] == "未知镜头" and 0xA434 in merged:
-        lens = _ex_ascii(merged[0xA434])
-        if lens:
-            res["lens"] = lens
-            contributed = True
+    if res["lens"] == "未知镜头":
+        # 兼容标准 0xA434 以及佳能 MakerNote 0x0095 镜头字符串
+        for t_lens in (0xA434, 0x0095):
+            if t_lens in merged:
+                lens = _ex_ascii(merged[t_lens])
+                if lens:
+                    res["lens"] = lens
+                    contributed = True
+                    break
 
     # 【CR3 跨块合并护栏】CR3 部分 TIFF 块的值域偏移基准有私有 quirk，
     # 会解出 f/41486.1 之类的野值——物理量超界一律不采信，留给后续块补正确值
@@ -1191,7 +1560,7 @@ def parse_photo_rating(file_path: str) -> int:
                 return _rating_from(head[idx: idx + 65536])
             return _rating_from(head)
 
-        elif ext in (".cr3", ".cr2", ".arw", ".nef", ".dng"):
+        elif ext in (".cr3", ".cr2", ".arw", ".nef", ".dng", ".rw2"):
             ent = _RAW_BUNDLE_CACHE.get(file_path)
             if ent is not None:
                 try:
@@ -1201,13 +1570,23 @@ def parse_photo_rating(file_path: str) -> int:
 
             with open(p, 'rb') as f:
                 head_chunk = f.read(4 * 1024 * 1024)
+                tail_chunk = b""
+                if ext == ".rw2":
+                    f.seek(0, os.SEEK_END)
+                    fsize = f.tell()
+                    if fsize > len(head_chunk):
+                        f.seek(max(0, fsize - 65536))
+                        tail_chunk = f.read(65536)
 
-            # 内嵌 XMP 扫描
-            idx = head_chunk.find(b'<x:xmpmeta')
-            if idx >= 0:
-                r = _rating_from(head_chunk[idx: idx + 65536])
-                if r > 0:
-                    return r
+            # 内嵌 XMP 扫描（RW2 优先扫尾部追加区）
+            for buf_scan in (tail_chunk, head_chunk):
+                if not buf_scan:
+                    continue
+                idx = buf_scan.find(b'<x:xmpmeta')
+                if idx >= 0:
+                    r = _rating_from(buf_scan[idx: idx + 65536])
+                    if r > 0:
+                        return r
 
             # 索尼 ARW 专属：MakerNote 0x2002 硬件机内打星
             if ext == '.arw':
@@ -1314,7 +1693,7 @@ def _iter_raw_tiff_candidates(data: bytes):
         return results
 
     raw_offsets = []
-    if data[:4] in (b'II*\x00', b'MM\x00*'):
+    if data[:4] in (b'II*\x00', b'MM\x00*', b'IIU\x00'):
         raw_offsets.append(0)
     pos = 0
     while len(raw_offsets) < 128:
@@ -1340,7 +1719,7 @@ def _iter_raw_tiff_candidates(data: bytes):
             continue
         seen.add(off)
         tiff = data[off:]
-        if tiff[:4] not in (b'II*\x00', b'MM\x00*'):
+        if tiff[:4] not in (b'II*\x00', b'MM\x00*', b'IIU\x00'):
             continue
         endian = '<' if tiff[:2] == b'II' else '>'
         try:
@@ -1427,6 +1806,8 @@ def _makernote_vendor(tiff_data: bytes) -> bytes | None:
                 return b'SONY'
             if head.startswith(b'Nikon'):
                 return b'NIKON'
+            if head.startswith(b'Panasonic'):
+                return b'PANASONIC'
     except Exception:
         pass
     return None
@@ -1445,6 +1826,10 @@ def _af_from_jpeg_bytes(data: bytes, orientation: int = 1) -> list:
                 return boxes
         elif vendor == b'NIKON':
             boxes = _nikon_af_core(tiff_data, '<', orientation)
+            if boxes:
+                return boxes
+        elif vendor == b'PANASONIC':
+            boxes = _panasonic_af_core(tiff_data, '<', orientation)
             if boxes:
                 return boxes
         return _canon_af_core(tiff_data, '<' if tiff_data[:2] == b'II' else '>', orientation) or []
@@ -1626,7 +2011,48 @@ class ThumbnailTask(QRunnable):
                     self._safe_emit(self.signals.loaded, self.file_path, img)
                     return
 
-            # 2. 未命中缓存：按需预热 RAW 并读取星级
+            # 2. RAW-JPG 双格式互通直调：如果是 RAW 且有对应的 JPG，直接复用该 JPG 的缩略图，绝不重复提取！
+            if is_raw_file(self.file_path):
+                comp_jpg = _find_companion_jpg(Path(self.file_path))
+                if comp_jpg and comp_jpg.exists():
+                    try:
+                        c_mt = os.path.getmtime(comp_jpg)
+                        c_ck = hashlib.md5(f"{comp_jpg}_{c_mt}".encode("utf-8")).hexdigest()
+                        c_cache = get_thumbs_dir(self.target_cache_dir) / f"{c_ck}.jpg"
+                        # 2a. 对应 JPG 已经有缓存了，直接秒级复用并单向补齐 cache_file
+                        if c_cache.exists():
+                            img = QImage(str(c_cache))
+                            if not img.isNull():
+                                try:
+                                    shutil.copyfile(str(c_cache), str(cache_file))
+                                except Exception:
+                                    pass
+                                if not self.skip_meta:
+                                    self._safe_emit(self.signals.meta_loaded, self.file_path, parse_photo_rating(self.file_path))
+                                self._safe_emit(self.signals.loaded, self.file_path, img)
+                                return
+                        # 2b. 对应 JPG 还没生成缓存：直接解 JPG（速度比解几十兆的 RAW 快数十倍！）并双向落盘
+                        reader = QImageReader(str(comp_jpg))
+                        reader.setAutoTransform(True)
+                        orig_sz = reader.size()
+                        if orig_sz.isValid() and orig_sz.width() > 0 and orig_sz.height() > 0:
+                            reader.setScaledSize(orig_sz.scaled(self.target_size, self.target_size, Qt.KeepAspectRatio))
+                        img = reader.read()
+                        if not img.isNull():
+                            try:
+                                img.save(str(cache_file), "JPG", 85)
+                                if not c_cache.exists():
+                                    img.save(str(c_cache), "JPG", 85)
+                            except Exception:
+                                pass
+                            if not self.skip_meta:
+                                self._safe_emit(self.signals.meta_loaded, self.file_path, parse_photo_rating(self.file_path))
+                            self._safe_emit(self.signals.loaded, self.file_path, img)
+                            return
+                    except Exception:
+                        pass
+
+            # 3. 未命中缓存：按需预热 RAW 并读取星级
             if is_raw_file(self.file_path):
                 try:
                     _raw_bundle(self.file_path, light=True)
@@ -1738,14 +2164,32 @@ class FolderCoverTask(QRunnable):
                 except OSError:
                     continue
 
+            cover_jpg = thumbs_dir / "_folder_cover.jpg"
+            empty_flag = thumbs_dir / "_folder_cover.empty"
+
             if not earliest_fp:
+                try:
+                    empty_flag.write_text(str(os.path.getmtime(self.folder_path)), encoding="utf-8")
+                except Exception:
+                    pass
                 return
+
+            if empty_flag.exists():
+                try:
+                    empty_flag.unlink()
+                except Exception:
+                    pass
 
             ck = hashlib.md5(f"{earliest_fp}_{earliest_mt}".encode("utf-8")).hexdigest()
             cache_file = thumbs_dir / f"{ck}.jpg"
             if cache_file.exists():
                 img = QImage(str(cache_file))
                 if not img.isNull():
+                    try:
+                        if not cover_jpg.exists():
+                            img.save(str(cover_jpg), "JPG", 85)
+                    except Exception:
+                        pass
                     self._safe_emit(self.signals.loaded, self.folder_path, img)
                     return
 
@@ -1763,6 +2207,7 @@ class FolderCoverTask(QRunnable):
             if not img.isNull():
                 try:
                     img.save(str(cache_file), "JPG", 85)
+                    img.save(str(cover_jpg), "JPG", 85)
                 except Exception:
                     pass
                 self._safe_emit(self.signals.loaded, self.folder_path, img)
@@ -5241,6 +5686,14 @@ class DarkroomExportWorker(QThread):
                         raw_index[self.normalize_stem(stem)] = f_path
 
         def _deliver_jpg(src: Path, dst_dir: Path, cur: int, total: int, tag: str) -> bool:
+            # 1. 核心判断：如果有现成同名/同编号的原厂直出 JPG，直接复制！0ms 解码，100% 原始 EXIF
+            companion_jpg = _find_companion_jpg(src)
+            if companion_jpg and companion_jpg.exists():
+                out_name = src.stem + ".jpg"
+                self.sig_progress.emit(cur, total, f"{tag} (直接复用原厂直出 JPG): {out_name}")
+                shutil.copy2(companion_jpg, dst_dir / out_name)
+                return True
+
             raw_target_path = None
             img = None
 
@@ -5281,7 +5734,7 @@ class DarkroomExportWorker(QThread):
             if img is not None and not img.isNull():
                 out = dst_dir / (src.stem + ".jpg")
                 try:
-                    if not img.save(str(out), "JPG", 95):
+                    if not save_qimage_with_exif(img, str(out), str(raw_target_path or src), quality=95):
                         return False
                 except Exception:
                     return False
@@ -5335,7 +5788,7 @@ class DarkroomExportWorker(QThread):
                 else:
                     # 1. 优先就地同级探测（同目录下存在同名 .cr3 / .CR3 / .arw 等直接秒杀命中）
                     raw_file = None
-                    for raw_ext in ('.cr3', '.CR3', '.arw', '.ARW', '.nef', '.NEF', '.dng', '.DNG'):
+                    for raw_ext in ('.cr3', '.CR3', '.arw', '.ARW', '.nef', '.NEF', '.dng', '.DNG', '.rw2', '.RW2'):
                         sibling = src.with_suffix(raw_ext)
                         if sibling.exists():
                             raw_file = sibling
@@ -5705,6 +6158,13 @@ class AlbumPageWidget(QWidget):
         self._live_thumb_tasks = set()   # QRunnable 存续保险（防 autoDelete 与 GC 双重析构）
         self.warmup_total = 0
         self.warmup_finished_count = 0
+        self._load_gen_id = 0
+        self._queued_thumb_paths = set()
+        self._folder_cover_cache = {}
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(min(6, os.cpu_count() or 4))
+        self._upgrade_pool = QThreadPool(self)
+        self._upgrade_pool.setMaxThreadCount(2)
 
         self.nav_history = []
         self.nav_index = -1
@@ -6021,6 +6481,9 @@ class AlbumPageWidget(QWidget):
         # 【核心实例】画廊网格视图
         self.gallery = AdvancedGalleryView(self, is_darkroom=False)
         self.gallery.setModel(self.model)
+        self.setAcceptDrops(True)
+        self.gallery.setAcceptDrops(False)
+        self.gallery.viewport().setAcceptDrops(False)
         self.gallery.delegate.ratings = self.ratings
         self.categories = load_class_cache(self.active_cache_dir)
         self.gallery.delegate.categories = self.categories
@@ -6165,6 +6628,37 @@ class AlbumPageWidget(QWidget):
 
         root_layout.addWidget(self.page_stack)
 
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    lp = url.toLocalFile()
+                    if os.path.isdir(lp) or Path(lp).suffix.lower() in (VALID_IMAGE_EXTS | RAW_IMAGE_EXTS):
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasUrls():
+            return
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
+            lp = url.toLocalFile()
+            if os.path.isdir(lp):
+                if self.page_stack.currentIndex() == 2:
+                    self.row1_widget.setVisible(True)
+                    self.row2_gallery_box.setVisible(True)
+                    self.row2_viewer_box.setVisible(False)
+                    self.sig_viewer_active.emit(False)
+                self.load_folder(lp, record_history=True)
+                event.acceptProposedAction()
+                return
+            elif os.path.isfile(lp) and Path(lp).suffix.lower() in (VALID_IMAGE_EXTS | RAW_IMAGE_EXTS):
+                self.open_photo_direct(lp)
+                event.acceptProposedAction()
+                return
+
     def _load_initial_default_path(self):
         settings = QSettings("AnicropGeeks", "AnicropStudio")
         default_path = settings.value("default_album_path", "") or settings.value(self.settings_dir_key, "")
@@ -6176,26 +6670,53 @@ class AlbumPageWidget(QWidget):
         p = Path(file_path)
         if not p.exists() or not p.is_file():
             return
+
+        # 1. 格式与日期兜底：避免右键打开 RAW 或老照片时被默认筛选器过滤掉
+        if is_raw_file(str(p)) and hasattr(self, "combo_format"):
+            if self.combo_format.currentData() == "jpg":
+                self.combo_format.blockSignals(True)
+                idx_all = self.combo_format.findData("all")
+                if idx_all >= 0:
+                    self.combo_format.setCurrentIndex(idx_all)
+                self.combo_format.blockSignals(False)
+
+        if hasattr(self, "combo_date") and not self._passes_date_filter(str(p)):
+            self.combo_date.blockSignals(True)
+            idx_date_all = self.combo_date.findData("all")
+            if idx_date_all >= 0:
+                self.combo_date.setCurrentIndex(idx_date_all)
+            self.combo_date.blockSignals(False)
+
         folder = str(p.parent)
         self.load_folder(folder, record_history=True)
 
-        full_list = getattr(self, "_ungrouped_photos", self.photos)
+        full_list = list(getattr(self, "_ungrouped_photos", self.photos))
         abs_target = str(p)
-        if abs_target not in full_list:
-            full_list = [abs_target] + [x for x in full_list if x != abs_target]
+        target_norm = os.path.normcase(os.path.abspath(abs_target))
 
-        idx = full_list.index(abs_target) if abs_target in full_list else 0
-        is_checked = abs_target in self.gallery.delegate.selected_set
+        matched_path = None
+        for item in full_list:
+            if os.path.normcase(os.path.abspath(item)) == target_norm:
+                matched_path = item
+                break
+
+        if matched_path is None:
+            full_list = [abs_target] + full_list
+            matched_path = abs_target
+
+        idx = full_list.index(matched_path)
+        is_checked = matched_path in self.gallery.delegate.selected_set
+
+        self.row1_widget.setVisible(False)
+        self.row2_gallery_box.setVisible(False)
+        self.row2_viewer_box.setVisible(True)
+        self.page_stack.setCurrentIndex(2)
         self.photo_viewer.load_context(
             idx, full_list,
             thumb_cache=self.gallery.delegate.thumb_cache,
             is_marked=is_checked,
             full_photo_list=full_list
         )
-        self.row1_widget.setVisible(False)
-        self.row2_gallery_box.setVisible(False)
-        self.row2_viewer_box.setVisible(True)
-        self.page_stack.setCurrentIndex(2)
         self.photo_viewer.setFocus()
         self.sig_viewer_active.emit(True)
 
@@ -6402,9 +6923,17 @@ class AlbumPageWidget(QWidget):
         if hasattr(win, "indicator") and win.indicator:
             win.indicator.set_busy(False)
 
+        self._load_gen_id += 1
+        cur_gen = self._load_gen_id
+        self._thumb_pool.clear()
+        self._upgrade_pool.clear()
+        self._queued_thumb_paths.clear()
+
         self.active_cache_dir = self._resolve_folder_cache_dir(p)
         migrate_legacy_cache(self.active_cache_dir)
         self.gallery.delegate.clear_cache()
+        for k_dir, pix in self._folder_cover_cache.items():
+            self.gallery.delegate.thumb_cache[k_dir] = pix
         cached_ratings_map = self._load_ratings_cache(self.active_cache_dir)
         self.photo_locations = load_cached_locations(self.active_cache_dir)
 
@@ -6448,17 +6977,46 @@ class AlbumPageWidget(QWidget):
                 self.ratings[fp] = int(rec[1])
                 valid_meta_paths.add(fp)
 
-        self._rebuild_photo_list()
+        self._is_loading_folder = True
+        try:
+            self._rebuild_photo_list()
+        finally:
+            self._is_loading_folder = False
 
-        warmup_list = getattr(self, "_ungrouped_photos", self.photos)
+        raw_warmup_list = getattr(self, "_ungrouped_photos", self.photos)
+        # 核心铁律：RAW+JPG 同时存在时，严格只扫 JPG，排除多余 RAW
+        warmup_list = self._dedup_scan_list(raw_warmup_list)
         filtered_dirs = self._get_filtered_subdirs()
 
-        # 纯根目录（只有子文件夹、没有直接照片）时：给子文件夹封面加载也挂上进度条！
+        uncached_dirs = []
+        for sd in filtered_dirs:
+            if sd in self._folder_cover_cache:
+                continue
+            sd_cache = self._resolve_folder_cache_dir(Path(sd))
+            thumbs_dir = sd_cache / "thumbs"
+            cover_jpg = thumbs_dir / "_folder_cover.jpg"
+            empty_flag = thumbs_dir / "_folder_cover.empty"
+            if cover_jpg.exists():
+                pix = QPixmap(str(cover_jpg))
+                if not pix.isNull():
+                    self._folder_cover_cache[sd] = pix
+                    self.gallery.delegate.thumb_cache[sd] = pix
+                    continue
+            if empty_flag.exists():
+                try:
+                    if empty_flag.read_text(encoding="utf-8").strip() == str(os.path.getmtime(sd)):
+                        continue
+                except Exception:
+                    pass
+            uncached_dirs.append(sd)
+
         if not warmup_list:
-            if not filtered_dirs:
+            if not uncached_dirs:
+                self.btn_open.setEnabled(True)
                 self.page_stack.setCurrentIndex(0)
+                self.gallery.viewport().update()
                 return
-            self.warmup_total = len(filtered_dirs)
+            self.warmup_total = len(uncached_dirs)
             self.warmup_finished_count = 0
             self._warmup_done_fired = False
             self._provisional_pending = set()
@@ -6468,30 +7026,30 @@ class AlbumPageWidget(QWidget):
             self.page_stack.setCurrentIndex(1)
             self.btn_open.setEnabled(False)
 
-            cover_pool = QThreadPool.globalInstance()
-            cover_pool.setMaxThreadCount(min(6, os.cpu_count() or 4))
-            for sd in filtered_dirs:
+            for sd in uncached_dirs:
                 sd_cache = self._resolve_folder_cache_dir(Path(sd))
                 c_task = FolderCoverTask(sd, sd_cache)
                 c_task.setAutoDelete(False)
+                c_task.signals.gen_id = cur_gen
+                c_task.signals._owner_task = c_task
                 self._live_thumb_tasks.add(c_task)
                 c_task.signals.loaded.connect(self._on_single_thumb_cached)
                 c_task.signals.task_done.connect(self._on_single_task_done)
-                c_task.signals.task_done.connect(lambda p, t=c_task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
-                cover_pool.start(c_task)
+                c_task.signals.task_done.connect(self._release_live_task)
+                self._thumb_pool.start(c_task)
             return
 
-        # 既有子文件夹又有照片时，子文件夹封面静默后台跑（迁移也在后台，不卡主线程）
-        if filtered_dirs:
-            cover_pool = QThreadPool.globalInstance()
-            for sd in filtered_dirs:
+        if uncached_dirs:
+            for sd in uncached_dirs:
                 sd_cache = self._resolve_folder_cache_dir(Path(sd))
                 c_task = FolderCoverTask(sd, sd_cache)
                 c_task.setAutoDelete(False)
+                c_task.signals.gen_id = cur_gen
+                c_task.signals._owner_task = c_task
                 self._live_thumb_tasks.add(c_task)
                 c_task.signals.loaded.connect(self._on_single_thumb_cached)
-                c_task.signals.task_done.connect(lambda p, t=c_task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
-                cover_pool.start(c_task)
+                c_task.signals.task_done.connect(self._release_live_task)
+                self._thumb_pool.start(c_task)
         # 统计已有多少张图命中 .cache：超过一半已缓存就直接展示画廊后台秒贴，不再卡进度条
         cached_hits = 0
         for fp in warmup_list:
@@ -6521,32 +7079,27 @@ class AlbumPageWidget(QWidget):
                 self.page_stack.setCurrentIndex(0)
             self.btn_open.setEnabled(True)
         else:
+            self.lbl_loading_title.setText("⚡ 正在极速预热超清 512px 缩略图...")
             self.progress_loading.setValue(0)
             self.lbl_loading_detail.setText(f"预热进度: 0 / {self.warmup_total} (0%)")
             self.page_stack.setCurrentIndex(1)
             self.btn_open.setEnabled(False)
 
-        thread_pool = QThreadPool.globalInstance()
-        thread_pool.setMaxThreadCount(min(6, os.cpu_count() or 4))
-
         self._provisional_pending = set()
-        self._upgrade_pool = QThreadPool(self)
-        self._upgrade_pool.setMaxThreadCount(2)  # 升级梯队压低线程数，浏览时后台渐进补高清不抢资源
-
-        # 【对象存续保险】QRunnable 默认 autoDelete，C++ 跑完就析构；Python 侧无引用又会被 GC——
-        # 两边抢一个对象就是随机 access violation。挂引用 + 手动管生命周期，done 后才释放。
-        self._live_thumb_tasks = set()
         for photo_path in warmup_list:
+            self._queued_thumb_paths.add(photo_path)
             skip_meta = photo_path in valid_meta_paths
             task = ThumbnailTask(photo_path, self.active_cache_dir, provisional_ok=True, skip_meta=skip_meta)
             task.setAutoDelete(False)
+            task.signals.gen_id = cur_gen
+            task.signals._owner_task = task
             self._live_thumb_tasks.add(task)
             task.signals.loaded.connect(self._on_single_thumb_cached)
             task.signals.task_done.connect(self._on_single_task_done)
             task.signals.meta_loaded.connect(self._on_rating_loaded)
             task.signals.provisional_used.connect(self._on_provisional_used)
-            task.signals.task_done.connect(lambda p, t=task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
-            thread_pool.start(task)
+            task.signals.task_done.connect(self._release_live_task)
+            self._thumb_pool.start(task)
 
     def _load_ratings_cache(self, cache_dir: Path) -> dict:
         if not cache_dir:
@@ -6576,27 +7129,61 @@ class AlbumPageWidget(QWidget):
         except Exception:
             pass
 
+    def _release_live_task(self, _fp: str = ""):
+        sender = self.sender()
+        task = getattr(sender, "_owner_task", None) if sender is not None else None
+        if task is not None:
+            QTimer.singleShot(200, lambda t=task: self._live_thumb_tasks.discard(t))
+
     def _on_provisional_used(self, file_path: str):
+        sender = self.sender()
+        gen_id = getattr(sender, "gen_id", -1) if sender is not None else -1
+        if gen_id != -1 and gen_id != self._load_gen_id:
+            return
         self._provisional_pending.add(file_path)
 
     def _start_thumb_upgrade_pass(self):
         """预热结束后后台渐进把 EXIF 小图升级为全质量 512px 缩略图（并落盘缓存，下次秒开）"""
         pending = list(self._provisional_pending)
         self._provisional_pending = set()
+        cur_gen = self._load_gen_id
         _crashlog(f"[album] 升级梯队启动 {len(pending)} 张")
         for photo_path in pending:
             task = ThumbnailTask(photo_path, self.active_cache_dir, provisional_ok=False)
-            task.setAutoDelete(False)  # 同预热：防 C++/GC 双重析构竞态
+            task.setAutoDelete(False)
+            task.signals.gen_id = cur_gen
+            task.signals._owner_task = task
             self._live_thumb_tasks.add(task)
             task.signals.loaded.connect(self._on_single_thumb_cached)
-            task.signals.task_done.connect(lambda p, t=task: QTimer.singleShot(200, lambda: self._live_thumb_tasks.discard(t)))
+            task.signals.task_done.connect(self._release_live_task)
             self._upgrade_pool.start(task)
 
     def _on_single_thumb_cached(self, file_path: str, qimage: QImage):
-        # 信号跨线程传来 QImage（线程安全），此处是 GUI 线程，转 QPixmap 入缓存
-        self.gallery.delegate.thumb_cache[file_path] = QPixmap.fromImage(qimage)
+        sender = self.sender()
+        gen_id = getattr(sender, "gen_id", -1) if sender is not None else -1
+        if gen_id != -1 and gen_id != self._load_gen_id:
+            return
+        pix = QPixmap.fromImage(qimage)
+        self.gallery.delegate.thumb_cache[file_path] = pix
+
+        if os.path.isdir(file_path):
+            self._folder_cover_cache[file_path] = pix
+        else:
+            # 双向互认：JPG 扫完，同名 RAW 瞬间共享该缩略图，杜绝 RAW 产生扫描任务
+            p = Path(file_path)
+            tcache = self.gallery.delegate.thumb_cache
+            if is_raw_file(file_path):
+                comp = _find_companion_jpg(p)
+                if comp and comp.exists():
+                    tcache[str(comp)] = pix
+            else:
+                for r_ext in RAW_IMAGE_EXTS:
+                    for ext_c in (r_ext, r_ext.upper()):
+                        r_cand = p.with_suffix(ext_c)
+                        if r_cand.exists():
+                            tcache[str(r_cand)] = pix
+
         if self.page_stack.currentIndex() == 0:
-            # 重绘合并：升级梯队逐张到图，每张都全量重绘会把事件队列打爆（假死），80ms 合并成一帧
             if not getattr(self, "_thumb_repaint_timer", None):
                 self._thumb_repaint_timer = QTimer(self)
                 self._thumb_repaint_timer.setSingleShot(True)
@@ -6605,6 +7192,10 @@ class AlbumPageWidget(QWidget):
             self._thumb_repaint_timer.start()
 
     def _on_single_task_done(self, file_path: str):
+        sender = self.sender()
+        gen_id = getattr(sender, "gen_id", -1) if sender is not None else -1
+        if gen_id != -1 and gen_id != self._load_gen_id:
+            return
         self.warmup_finished_count += 1
         pct = int((min(self.warmup_finished_count, self.warmup_total) / self.warmup_total) * 100) if self.warmup_total > 0 else 100
         self.progress_loading.setValue(pct)
@@ -6618,19 +7209,27 @@ class AlbumPageWidget(QWidget):
             self._save_ratings_cache()
             self.btn_open.setEnabled(True)
             self._rebuild_photo_list()
-            cur_sort = self.combo_sort.currentData()
-            if cur_sort == "map":
-                self._enter_map_mode()
-            elif cur_sort == "character":
-                self._enter_character_mode()
-            elif cur_sort == "timeline":
-                self._enter_timeline_mode()
-            else:
-                self.page_stack.setCurrentIndex(0)
+
+            # 若当前已通过“打开方式”或双击进入大图检视器，严禁异步回调把页面踢回画廊
+            in_viewer = (self.page_stack.currentIndex() == 2) or self.row2_viewer_box.isVisible()
+            if in_viewer:
                 self.gallery.viewport().update()
+                self.photo_viewer.filmstrip_view.viewport().update()
+            else:
+                cur_sort = self.combo_sort.currentData()
+                if cur_sort == "map":
+                    self._enter_map_mode()
+                elif cur_sort == "character":
+                    self._enter_character_mode()
+                elif cur_sort == "timeline":
+                    self._enter_timeline_mode()
+                else:
+                    self.page_stack.setCurrentIndex(0)
+                    self.gallery.viewport().update()
+                if self.photos:
+                    self.sig_selection_changed.emit(self.photos[0], 0, len(self.photos))
+
             self._start_thumb_upgrade_pass()
-            if self.photos:
-                self.sig_selection_changed.emit(self.photos[0], 0, len(self.photos))
 
     def _on_ai_faces_clicked(self):
         pool = list(self._all_jpgs) + [p for p in self._all_raws if p not in self._all_jpgs]
@@ -6799,6 +7398,7 @@ class AlbumPageWidget(QWidget):
             thumb_cache=self.gallery.delegate.thumb_cache,
             selected_set=self.gallery.delegate.selected_set,
             is_selection_mode=self.gallery.delegate.is_selection_mode,
+            cache_dir=self.active_cache_dir,
         )
         overlay.setGeometry(host.rect())
         overlay.sig_selection_changed.connect(self._on_flyout_selection_sync)
@@ -6932,6 +7532,28 @@ class AlbumPageWidget(QWidget):
             self._enter_timeline_mode()
         else:
             self.gallery.viewport().update()
+
+    def _dedup_scan_list(self, paths: list[str]) -> list[str]:
+        """
+        RAW+JPG 双格式互斥扫描规则：
+        如果同时存在 RAW+JPG，严格只扫描轻量的 JPG，RAW 绝不入队；
+        只有完全没有对应 JPG 的【单独/孤儿 RAW】，才进入扫描队列。
+        """
+        scan_set = set()
+        for p_str in paths:
+            p = Path(p_str)
+            ext = p.suffix.lower()
+            if ext in VALID_IMAGE_EXTS:
+                scan_set.add(p_str)
+            elif ext in RAW_IMAGE_EXTS:
+                comp = _find_companion_jpg(p)
+                if comp and comp.exists():
+                    # 存在配对 JPG：只把该 JPG 放入扫描队列，当前 RAW 坚决剔除！
+                    scan_set.add(str(comp))
+                else:
+                    # 单独的孤儿 RAW：没有配对 JPG，必须扫描 RAW 本身
+                    scan_set.add(p_str)
+        return list(scan_set)
 
     def _passes_date_filter(self, path_str: str) -> bool:
         mode = self.combo_date.currentData() if hasattr(self, "combo_date") else "all"
@@ -7390,6 +8012,46 @@ class AlbumPageWidget(QWidget):
             self.photo_viewer.setFocus()
             self.sig_viewer_active.emit(True)
 
+    def _ensure_visible_thumbs(self, photo_paths: list[str]):
+        """切换仅 JPG / 仅 RAW / 日期筛选时，自动为尚未加载缩略图的照片派发后台任务"""
+        if not self.active_cache_dir or not photo_paths:
+            return
+        cur_gen = self._load_gen_id
+        tcache = self.gallery.delegate.thumb_cache
+
+        needed_scan = []
+        for fp in photo_paths:
+            if fp in tcache:
+                continue
+            p = Path(fp)
+            if is_raw_file(fp):
+                comp = _find_companion_jpg(p)
+                if comp and comp.exists():
+                    if str(comp) in tcache:
+                        tcache[fp] = tcache[str(comp)]
+                        continue
+                    # 对应 JPG 还没扫过：优先把 JPG 送去扫，绝不扫大体积 RAW！
+                    comp_str = str(comp)
+                    if comp_str not in self._queued_thumb_paths and comp_str not in needed_scan:
+                        needed_scan.append(comp_str)
+                    continue
+            if fp not in self._queued_thumb_paths and fp not in needed_scan:
+                needed_scan.append(fp)
+
+        for fp in needed_scan:
+            if fp in self._queued_thumb_paths or not os.path.exists(fp):
+                continue
+            self._queued_thumb_paths.add(fp)
+            task = ThumbnailTask(fp, self.active_cache_dir, provisional_ok=False, skip_meta=(fp in self.ratings))
+            task.setAutoDelete(False)
+            task.signals.gen_id = cur_gen
+            task.signals._owner_task = task
+            self._live_thumb_tasks.add(task)
+            task.signals.loaded.connect(self._on_single_thumb_cached)
+            task.signals.meta_loaded.connect(self._on_rating_loaded)
+            task.signals.task_done.connect(self._release_live_task)
+            self._thumb_pool.start(task)
+
     def _rebuild_photo_list(self):
         """统一重建: 格式分流 -> 过滤 (打星/关键词搜索) -> 排序 (统一创建日期) -> 刷新模型与统计"""
         fmt_mode = self.combo_format.currentData() if hasattr(self, 'combo_format') else "jpg"
@@ -7490,6 +8152,19 @@ class AlbumPageWidget(QWidget):
         self._ungrouped_photos = list(photos)
         
         if hasattr(self, "btn_burst_group") and self.btn_burst_group.isChecked():
+            if need_burst_async(photos):
+                self.gallery.delegate.burst_groups = {}
+                self.photos = photos
+                all_items = [(d, True) for d in sub_dirs] + [(f, False) for f in photos]
+                self.model.set_items(all_items)
+                total_jpg = len(self._all_jpgs)
+                total_raw = len(self._all_raws)
+                rated_cnt = sum(1 for p in base_pool if self.ratings.get(p, 0) > 0)
+                self.lbl_stats.setText(
+                    f"📁 {len(self._sub_dirs)} 文件夹 | 📷 {total_jpg} JPG | 🎞️ {total_raw} RAW | 展现 {len(photos)} 张 | ⭐ {rated_cnt} 打星"
+                )
+                self._start_burst_group_async(photos, sub_dirs)
+                return
             display_photos, burst_map = group_burst_photos(photos, self.gallery.delegate.thumb_cache, None, "reject")
             self.gallery.delegate.burst_groups = burst_map
         else:
@@ -7507,8 +8182,99 @@ class AlbumPageWidget(QWidget):
             f"📁 {len(self._sub_dirs)} 文件夹 | 📷 {total_jpg} JPG | 🎞️ {total_raw} RAW | 展现 {len(photos)} 张 | ⭐ {rated_cnt} 打星"
         )
 
+        if not getattr(self, "_is_loading_folder", False):
+            self._ensure_visible_thumbs(photos)
+
+    def _start_burst_group_async(self, photos: list, sub_dirs: list):
+        old_w = getattr(self, "_burst_worker", None)
+        if old_w is not None and old_w.isRunning():
+            old_w.cancel()
+            old_w.wait(200)
+
+        # 主线程把 QPixmap 转 QImage，保证子线程 100% 安全
+        qimg_cache = {}
+        tcache = self.gallery.delegate.thumb_cache
+        for p in photos:
+            pix = tcache.get(p)
+            if pix is not None and not pix.isNull():
+                qimg_cache[p] = pix.toImage()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📦 正在执行连拍智能分组...")
+        dlg.setFixedSize(440, 130)
+        dlg.setStyleSheet("""
+            QDialog { background-color: #141418; color: #e4e4e7; }
+            QLabel { color: #e4e4e7; font-size: 12px; }
+            QProgressBar {
+                background-color: #1f1f24; border: 1px solid #3f3f46; border-radius: 5px;
+                text-align: center; color: #f4f4f5; font-weight: bold; height: 18px;
+            }
+            QProgressBar::chunk { background-color: #0284c7; border-radius: 4px; }
+            QPushButton { background-color: #7f1d1d; color: #fff; border: none; border-radius: 4px; padding: 4px 12px; font-weight: bold; }
+        """)
+        pv = QVBoxLayout(dlg)
+        lbl_st = QLabel("正在分析快门时间轴与画面连续性...")
+        pv.addWidget(lbl_st)
+        pbar = QProgressBar()
+        pbar.setValue(0)
+        pv.addWidget(pbar)
+        h_btn = QHBoxLayout()
+        h_btn.addStretch()
+        btn_cancel = QPushButton("取消")
+        h_btn.addWidget(btn_cancel)
+        pv.addLayout(h_btn)
+
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(True)
+            win.indicator.set_progress(0.0)
+
+        worker = BurstGroupWorker(photos, qimg_cache, hidden_set=None, cull_mode="reject")
+        self._burst_worker = worker
+        btn_cancel.clicked.connect(lambda: (worker.cancel(), dlg.close()))
+
+        def _on_prog(cur: int, tot: int, msg: str):
+            pct = int((cur / tot) * 100) if tot > 0 else 100
+            pbar.setValue(pct)
+            lbl_st.setText(msg)
+            if hasattr(win, "indicator") and win.indicator:
+                win.indicator.set_progress(cur / float(max(1, tot)))
+
+        def _on_done(display_covers: list, burst_map: dict, canceled: bool):
+            dlg.close()
+            if hasattr(win, "indicator") and win.indicator:
+                win.indicator.set_busy(False)
+                win.indicator.set_progress(0.0)
+            if canceled:
+                self.btn_burst_group.blockSignals(True)
+                self.btn_burst_group.setChecked(False)
+                self.btn_burst_group.blockSignals(False)
+                return
+            if self.btn_burst_group.isChecked():
+                self.gallery.delegate.burst_groups = burst_map
+                self.photos = display_covers
+                all_items = [(d, True) for d in sub_dirs] + [(f, False) for f in display_covers]
+                self.model.set_items(all_items)
+                self.gallery.viewport().update()
+
+        worker.sig_progress.connect(_on_prog)
+        worker.sig_finished.connect(_on_done)
+        dlg.show()
+        worker.start()
+
     def _on_rating_loaded(self, file_path: str, rating: int):
         self.ratings[file_path] = rating
+        p = Path(file_path)
+        if is_raw_file(file_path):
+            comp = _find_companion_jpg(p)
+            if comp and comp.exists():
+                self.ratings[str(comp)] = rating
+        else:
+            for r_ext in RAW_IMAGE_EXTS:
+                for ext_c in (r_ext, r_ext.upper()):
+                    r_cand = p.with_suffix(ext_c)
+                    if r_cand.exists():
+                        self.ratings[str(r_cand)] = rating
         # 打星数据随缩略图管线流式到达，排序/统计在全量预热结束统一刷新，避免卡片抖动
 
     def _browse_folder(self):
@@ -7998,12 +8764,17 @@ class DarkroomPageWidget(QWidget):
             active_pool = list(self.all_darkroom_photos) if show_hidden else [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
 
             if hasattr(self, "btn_burst_group") and self.btn_burst_group.isChecked():
-                display_photos, burst_map = group_burst_photos(
-                    active_pool, delegate.thumb_cache,
-                    hidden_set=delegate.hidden_set,
-                    cull_mode=self.cull_mode
-                )
-                delegate.burst_groups = burst_map
+                if need_burst_async(active_pool):
+                    delegate.burst_groups = {}
+                    display_photos = active_pool
+                    self._start_darkroom_burst_async(active_pool)
+                else:
+                    display_photos, burst_map = group_burst_photos(
+                        active_pool, delegate.thumb_cache,
+                        hidden_set=delegate.hidden_set,
+                        cull_mode=self.cull_mode
+                    )
+                    delegate.burst_groups = burst_map
             else:
                 display_photos = active_pool
                 delegate.burst_groups = {}
@@ -8032,6 +8803,85 @@ class DarkroomPageWidget(QWidget):
 
         self.gallery.viewport().update()
         self._save_session()
+
+    def _start_darkroom_burst_async(self, active_pool: list):
+        old_w = getattr(self, "_dark_burst_worker", None)
+        if old_w is not None and old_w.isRunning():
+            old_w.cancel()
+            old_w.wait(200)
+
+        delegate = self.gallery.delegate
+        qimg_cache = {}
+        for p in active_pool:
+            pix = delegate.thumb_cache.get(p)
+            if pix is not None and not pix.isNull():
+                qimg_cache[p] = pix.toImage()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📦 暗房连拍智能分组中...")
+        dlg.setFixedSize(440, 130)
+        dlg.setStyleSheet("""
+            QDialog { background-color: #141418; color: #e4e4e7; }
+            QLabel { color: #e4e4e7; font-size: 12px; }
+            QProgressBar {
+                background-color: #1f1f24; border: 1px solid #3f3f46; border-radius: 5px;
+                text-align: center; color: #f4f4f5; font-weight: bold; height: 18px;
+            }
+            QProgressBar::chunk { background-color: #0284c7; border-radius: 4px; }
+            QPushButton { background-color: #7f1d1d; color: #fff; border: none; border-radius: 4px; padding: 4px 12px; font-weight: bold; }
+        """)
+        pv = QVBoxLayout(dlg)
+        lbl_st = QLabel("正在分析暗房照片连拍序列...")
+        pv.addWidget(lbl_st)
+        pbar = QProgressBar()
+        pbar.setValue(0)
+        pv.addWidget(pbar)
+        h_btn = QHBoxLayout()
+        h_btn.addStretch()
+        btn_cancel = QPushButton("取消")
+        h_btn.addWidget(btn_cancel)
+        pv.addLayout(h_btn)
+
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(True)
+            win.indicator.set_progress(0.0)
+
+        worker = BurstGroupWorker(
+            active_pool, qimg_cache,
+            hidden_set=delegate.hidden_set,
+            cull_mode=self.cull_mode,
+        )
+        self._dark_burst_worker = worker
+        btn_cancel.clicked.connect(lambda: (worker.cancel(), dlg.close()))
+
+        def _on_prog(cur: int, tot: int, msg: str):
+            pct = int((cur / tot) * 100) if tot > 0 else 100
+            pbar.setValue(pct)
+            lbl_st.setText(msg)
+            if hasattr(win, "indicator") and win.indicator:
+                win.indicator.set_progress(cur / float(max(1, tot)))
+
+        def _on_done(display_covers: list, burst_map: dict, canceled: bool):
+            dlg.close()
+            if hasattr(win, "indicator") and win.indicator:
+                win.indicator.set_busy(False)
+                win.indicator.set_progress(0.0)
+            if canceled:
+                self.btn_burst_group.blockSignals(True)
+                self.btn_burst_group.setChecked(False)
+                self.btn_burst_group.blockSignals(False)
+                return
+            if self.btn_burst_group.isChecked() and not self.is_viewing_trash:
+                delegate.burst_groups = burst_map
+                self.visible_photos = display_covers
+                self.model.set_photos(self.visible_photos)
+                self.gallery.viewport().update()
+
+        worker.sig_progress.connect(_on_prog)
+        worker.sig_finished.connect(_on_done)
+        dlg.show()
+        worker.start()
 
     def _clear_darkroom_all(self):
         self.all_darkroom_photos.clear()
@@ -8348,6 +9198,14 @@ class DarkroomPageWidget(QWidget):
         origin_rect = QRectF(top_left.x(), top_left.y(), card_rect.width(), card_rect.height())
 
         is_rm = self.gallery.delegate.is_remove_mode
+        dark_cache_dir = None
+        if self.p02_source_dir and Path(self.p02_source_dir).exists():
+            win = self.window()
+            if hasattr(win, "page_album"):
+                dark_cache_dir = win.page_album._resolve_folder_cache_dir(Path(self.p02_source_dir))
+        if dark_cache_dir is None:
+            dark_cache_dir = get_app_cache_root() / "_darkroom_restore"
+
         overlay = BurstFlyoutOverlay(
             host,
             group_photos=group_photos,
@@ -8355,6 +9213,7 @@ class DarkroomPageWidget(QWidget):
             thumb_cache=self.gallery.delegate.thumb_cache,
             selected_set=self.gallery.delegate.remove_set if is_rm else set(),
             is_selection_mode=is_rm,
+            cache_dir=dark_cache_dir,
         )
         overlay.setGeometry(host.rect())
         overlay.sig_selection_changed.connect(self._refresh_darkroom_view)

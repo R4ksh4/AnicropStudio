@@ -7,12 +7,14 @@ import math
 import os
 import shutil
 import struct
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve, QEvent, QMimeData, QObject, QPointF, QRectF,
-    Qt, QTimer, QUrl, Signal
+    QSettings, Qt, QTimer, QUrl, Signal
 )
 
 from PySide6.QtGui import (
@@ -21,8 +23,9 @@ from PySide6.QtGui import (
 )
 
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QFileDialog, QLineEdit, QMessageBox,
-    QPlainTextEdit, QTextEdit, QWidget
+    QAbstractSpinBox, QApplication, QComboBox, QDialog, QFileDialog,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget
 )
 
 
@@ -127,40 +130,314 @@ def paste_files_from_clipboard(dest_dir: str) -> dict:
         "msg": f"已{action_word} {done_cnt} 个文件到当前目录"
     }
 
+def _detect_default_archiver() -> str:
+    """自动嗅探本机常见压缩软件路径 (WinRAR / 7-Zip / Bandizip)"""
+    candidates = [
+        r"C:\Program Files\WinRAR\WinRAR.exe",
+        r"C:\Program Files (x86)\WinRAR\WinRAR.exe",
+        r"C:\Program Files\7-Zip\7zG.exe",
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files\Bandizip\Bandizip.exe",
+        r"C:\Program Files\Bandizip\bz.exe",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+class ExportActionDialog(QDialog):
+    """强制弹出的战术动作台：导出 / 在外部软件(PS)打开 / 指定软件压缩"""
+
+    def __init__(self, parent_widget: QWidget, valid_files: list[str], raw_files: list[str]):
+        super().__init__(parent_widget)
+        self.valid_files = valid_files
+        self.raw_files = raw_files
+        self.st = QSettings("AnicropGeeks", "AnicropStudio")
+        self.chosen_action = None  # "export" | "open_app" | "compress"
+        self.export_mode = "jpg"
+        self.target_app_path = ""
+        self.target_archiver_path = ""
+        self.archive_ext = ".zip"
+
+        self.setWindowTitle("⚡ 导出与外部联动中心")
+        self.resize(540, 340)
+        self.setStyleSheet("""
+            QDialog { background-color: #141418; color: #e4e4e7; }
+            QLabel { color: #e4e4e7; font-size: 12px; }
+            QFrame.Card { background-color: #18181e; border: 1px solid #27272f; border-radius: 6px; padding: 8px; }
+            QLineEdit, QComboBox {
+                background-color: #121216; border: 1px solid #3f3f46;
+                border-radius: 4px; padding: 5px 8px; color: #ffffff; font-size: 11px;
+            }
+            QLineEdit:focus, QComboBox:focus { border-color: #38bdf8; }
+            QPushButton {
+                background-color: #27272a; border: 1px solid #3f3f46;
+                border-radius: 5px; padding: 6px 12px; font-weight: bold; color: #e4e4e7;
+            }
+            QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }
+            QPushButton#PrimaryBtn { background-color: #0284c7; border: none; color: #ffffff; }
+            QPushButton#PrimaryBtn:hover { background-color: #0369a1; }
+            QPushButton#GreenBtn { background-color: #16a34a; border: none; color: #ffffff; }
+            QPushButton#GreenBtn:hover { background-color: #15803d; }
+            QPushButton#PurpleBtn { background-color: #7c3aed; border: none; color: #ffffff; }
+            QPushButton#PurpleBtn:hover { background-color: #6d28d9; }
+        """)
+        self._init_ui()
+
+    def _init_ui(self):
+        v = QVBoxLayout(self)
+        v.setContentsMargins(16, 16, 16, 16)
+        v.setSpacing(12)
+
+        raw_cnt = len(self.raw_files)
+        tot_cnt = len(self.valid_files)
+        summary = f"已锁定 {tot_cnt} 个文件（其中包含 {raw_cnt} 个 RAW 文件）" if raw_cnt else f"已锁定 {tot_cnt} 个图片文件"
+        lbl_top = QLabel(f"🎯 {summary}")
+        lbl_top.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 13px;")
+        v.addWidget(lbl_top)
+
+        # 1. 导出区
+        c_exp = QFrame()
+        c_exp.setProperty("class", "Card")
+        ce_l = QHBoxLayout(c_exp)
+        ce_l.addWidget(QLabel("📤 导出方式:"))
+        self.combo_exp = QComboBox()
+        if raw_cnt > 0:
+            self.combo_exp.addItem("📦 全部导出 (RAW + 转 JPG)", "all")
+            self.combo_exp.addItem("🎞️ 仅导出 RAW 原片", "raw")
+            self.combo_exp.addItem("📷 仅导出 / 转出 JPG", "jpg")
+        else:
+            self.combo_exp.addItem("📷 直接导出原图", "jpg")
+        ce_l.addWidget(self.combo_exp, stretch=1)
+        btn_exp = QPushButton("导出到目录...")
+        btn_exp.setObjectName("PrimaryBtn")
+        btn_exp.clicked.connect(self._on_export)
+        ce_l.addWidget(btn_exp)
+        v.addWidget(c_exp)
+
+        # 2. 在其他软件打开 (PS / 像素蛋糕 / LR)
+        c_app = QFrame()
+        c_app.setProperty("class", "Card")
+        ca_l = QVBoxLayout(c_app)
+        ca_l.setSpacing(6)
+        ca_l.addWidget(QLabel("🎨 在其他软件中打开 (如 Photoshop / 像素蛋糕 / Lightroom):"))
+        h_app = QHBoxLayout()
+        self.edit_app = QLineEdit(str(self.st.value("ext_open_app_path", "")))
+        self.edit_app.setPlaceholderText("指定外部软件 .exe 路径 (如 Photoshop.exe)...")
+        h_app.addWidget(self.edit_app, stretch=1)
+        btn_b_app = QPushButton("浏览...")
+        btn_b_app.clicked.connect(self._browse_app)
+        h_app.addWidget(btn_b_app)
+        btn_open_app = QPushButton("🚀 打开")
+        btn_open_app.setObjectName("GreenBtn")
+        btn_open_app.clicked.connect(self._on_open_app)
+        h_app.addWidget(btn_open_app)
+        ca_l.addLayout(h_app)
+        v.addWidget(c_app)
+
+        # 3. 打包压缩 (指定 WinRAR / 7-Zip / Bandizip)
+        c_zip = QFrame()
+        c_zip.setProperty("class", "Card")
+        cz_l = QVBoxLayout(c_zip)
+        cz_l.setSpacing(6)
+        cz_l.addWidget(QLabel("🗜️ 打包压缩 (支持指定 WinRAR / 7-Zip / Bandizip):"))
+        h_zip = QHBoxLayout()
+        saved_arch = str(self.st.value("ext_archiver_path", "")) or _detect_default_archiver()
+        self.edit_arch = QLineEdit(saved_arch)
+        self.edit_arch.setPlaceholderText("指定压缩软件 .exe (如 WinRAR.exe / 7zG.exe)...")
+        h_zip.addWidget(self.edit_arch, stretch=1)
+        btn_b_arch = QPushButton("浏览...")
+        btn_b_arch.clicked.connect(self._browse_archiver)
+        h_zip.addWidget(btn_b_arch)
+        self.combo_arch_ext = QComboBox()
+        self.combo_arch_ext.addItems([".zip", ".rar", ".7z"])
+        self.combo_arch_ext.setFixedWidth(64)
+        h_zip.addWidget(self.combo_arch_ext)
+        btn_comp = QPushButton("📦 压缩...")
+        btn_comp.setObjectName("PurpleBtn")
+        btn_comp.clicked.connect(self._on_compress)
+        h_zip.addWidget(btn_comp)
+        cz_l.addLayout(h_zip)
+        v.addWidget(c_zip)
+
+        h_bot = QHBoxLayout()
+        h_bot.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        h_bot.addWidget(btn_cancel)
+        v.addLayout(h_bot)
+
+    def _browse_app(self):
+        f, _ = QFileDialog.getOpenFileName(self, "选择外部修图/看图软件", self.edit_app.text() or r"C:\Program Files", "可执行文件 (*.exe);;所有文件 (*.*)")
+        if f:
+            self.edit_app.setText(f)
+
+    def _browse_archiver(self):
+        f, _ = QFileDialog.getOpenFileName(self, "选择压缩软件 (WinRAR / 7-Zip / Bandizip)", self.edit_arch.text() or r"C:\Program Files", "可执行文件 (*.exe);;所有文件 (*.*)")
+        if f:
+            self.edit_arch.setText(f)
+
+    def _on_export(self):
+        self.chosen_action = "export"
+        self.export_mode = self.combo_exp.currentData()
+        self.accept()
+
+    def _on_open_app(self):
+        app_p = self.edit_app.text().strip().strip('"')
+        if not app_p or not os.path.isfile(app_p):
+            QMessageBox.warning(self, "路径无效", "请先指定有效的外部软件 .exe 路径！")
+            return
+        self.st.setValue("ext_open_app_path", app_p)
+        self.target_app_path = app_p
+        self.chosen_action = "open_app"
+        self.accept()
+
+    def _on_compress(self):
+        arch_p = self.edit_arch.text().strip().strip('"')
+        if not arch_p or not os.path.isfile(arch_p):
+            QMessageBox.warning(self, "路径无效", "请先指定有效的压缩软件 .exe（如 WinRAR.exe / 7zG.exe）！")
+            return
+        self.st.setValue("ext_archiver_path", arch_p)
+        self.target_archiver_path = arch_p
+        self.archive_ext = self.combo_arch_ext.currentText()
+        self.chosen_action = "compress"
+        self.accept()
+
+
+def _show_done_location_dialog(parent_widget: QWidget, title: str, message: str, target_path: str, is_file: bool = False):
+    """导出/压缩完成弹窗，支持一键打开资源管理器并定位到文件或目录"""
+    dlg = QDialog(parent_widget)
+    dlg.setWindowTitle(title)
+    dlg.setFixedWidth(420)
+    dlg.setStyleSheet("""
+        QDialog { background-color: #141418; color: #e4e4e7; }
+        QLabel { color: #e4e4e7; font-size: 13px; line-height: 1.5; }
+        QPushButton {
+            background-color: #27272a; border: 1px solid #3f3f46;
+            border-radius: 5px; padding: 6px 16px; font-weight: bold; color: #e4e4e7;
+        }
+        QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }
+        QPushButton#OpenLocBtn { background-color: #0284c7; border: none; color: #ffffff; }
+        QPushButton#OpenLocBtn:hover { background-color: #0369a1; }
+    """)
+    v = QVBoxLayout(dlg)
+    v.setContentsMargins(18, 18, 18, 16)
+    v.setSpacing(14)
+
+    lbl = QLabel(message)
+    lbl.setWordWrap(True)
+    v.addWidget(lbl)
+
+    btns = QHBoxLayout()
+    btns.addStretch()
+    btn_open = QPushButton("📂 打开文件位置")
+    btn_open.setObjectName("OpenLocBtn")
+
+    def _open_loc():
+        abs_p = os.path.normpath(os.path.abspath(target_path))
+        try:
+            if is_file and os.path.exists(abs_p):
+                subprocess.Popen(f'explorer /select,"{abs_p}"')
+            elif os.path.exists(abs_p):
+                os.startfile(abs_p)
+        except Exception:
+            pass
+        dlg.accept()
+
+    btn_open.clicked.connect(_open_loc)
+    btns.addWidget(btn_open)
+
+    btn_ok = QPushButton("确定")
+    btn_ok.clicked.connect(dlg.accept)
+    btns.addWidget(btn_ok)
+    v.addLayout(btns)
+
+    dlg.exec()
+
 def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
-    """选中图片直接导出；若含 RAW 文件则弹窗询问仅 RAW / 转 JPG / 全部导出"""
-    from album import is_raw_file, load_photo_qimage
+    """强制弹出战术动作台：支持导出 / 在其他软件(PS等)打开 / 指定软件压缩"""
+    from album import is_raw_file, load_photo_qimage, save_qimage_with_exif
     from raw_fusion import is_rawpy_available, is_low_res_raw_preview, is_raw_decode_enabled, fuse_raw_with_sooc_color
 
     valid = [p for p in file_paths if p and os.path.exists(p)]
     if not valid:
-        return {"ok": False, "msg": "没有可导出的有效文件"}
+        return {"ok": False, "msg": "没有可处理的有效文件"}
 
     raw_files = [p for p in valid if is_raw_file(p)]
-    export_mode = "jpg"  # 默认纯图片直接导出
+    dlg = ExportActionDialog(parent_widget, valid, raw_files)
+    if dlg.exec() != QDialog.Accepted or not dlg.chosen_action:
+        return {"ok": False, "canceled": True, "msg": "已取消"}
 
-    if raw_files:
-        box = QMessageBox(parent_widget)
-        box.setWindowTitle("导出格式选择")
-        box.setIcon(QMessageBox.Question)
-        box.setText(f"检测到所选 {len(valid)} 个文件中包含 {len(raw_files)} 个 RAW 文件。\n\n请选择导出方式：")
-        btn_raw = box.addButton("🎞️ 仅导出 RAW", QMessageBox.ActionRole)
-        btn_jpg = box.addButton("📷 导出为 JPG", QMessageBox.ActionRole)
-        btn_all = box.addButton("📦 全部 (RAW + JPG)", QMessageBox.AcceptRole)
-        btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(btn_all)
-        box.exec()
+    # 分支 1: 在外部软件 (PS / 像素蛋糕 / LR) 打开
+    if dlg.chosen_action == "open_app":
+        try:
+            subprocess.Popen([dlg.target_app_path, *valid])
+            app_name = Path(dlg.target_app_path).stem
+            return {"ok": True, "msg": f"已调用 {app_name} 打开 {len(valid)} 个文件"}
+        except Exception as e:
+            return {"ok": False, "msg": f"启动外部软件失败: {e}"}
 
-        clicked = box.clickedButton()
-        if clicked is btn_cancel or clicked is None:
-            return {"ok": False, "canceled": True, "msg": "已取消导出"}
-        if clicked is btn_raw:
-            export_mode = "raw"
-        elif clicked is btn_jpg:
-            export_mode = "jpg"
-        else:
-            export_mode = "all"
+    # 分支 2: 调用指定压缩软件 (WinRAR / 7-Zip / Bandizip) 打包
+    if dlg.chosen_action == "compress":
+        first_p = Path(valid[0])
+        ext = dlg.archive_ext
+        default_arc = str(first_p.parent / f"{first_p.parent.name}_{len(valid)}张{ext}")
+        out_arc, _ = QFileDialog.getSaveFileName(
+            parent_widget, "保存压缩包", default_arc,
+            f"压缩包 (*{ext});;所有文件 (*.*)"
+        )
+        if not out_arc:
+            return {"ok": False, "canceled": True, "msg": "已取消压缩"}
 
+        arch_exe = dlg.target_archiver_path
+        exe_low = Path(arch_exe).name.lower()
+        list_fd, list_path = tempfile.mkstemp(prefix="anicrop_zip_", suffix=".txt")
+        try:
+            if "winrar" in exe_low or exe_low == "rar.exe":
+                list_enc = "utf-16"
+                cmd = [arch_exe, "a", "-ep1", "-scul", out_arc, f"@{list_path}"]
+            elif "7z" in exe_low:
+                list_enc = "utf-8"
+                cmd = [arch_exe, "a", "-scsUTF-8", out_arc, f"@{list_path}"]
+            elif "bandizip" in exe_low or exe_low == "bz.exe":
+                list_enc = "utf-8-sig"
+                cmd = [arch_exe, "c", out_arc, f"@{list_path}"]
+            else:
+                list_enc = "utf-8-sig"
+                cmd = [arch_exe, "a", out_arc, *valid]
+
+            with os.fdopen(list_fd, "w", encoding=list_enc) as lf:
+                for fp in valid:
+                    lf.write(fp + "\n")
+
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                subprocess.run(cmd, check=False)
+            finally:
+                QApplication.restoreOverrideCursor()
+
+            if os.path.exists(out_arc):
+                _show_done_location_dialog(
+                    parent_widget,
+                    "🗜️ 压缩完成",
+                    f"✅ 已打包压缩 {len(valid)} 个文件！\n\n压缩包位置：\n{out_arc}",
+                    out_arc,
+                    is_file=True,
+                )
+                return {"ok": True, "msg": f"已打包压缩 {len(valid)} 个文件 ➔ {Path(out_arc).name}"}
+            return {"ok": False, "msg": "压缩软件未生成目标压缩包"}
+        except Exception as e:
+            return {"ok": False, "msg": f"压缩异常: {e}"}
+        finally:
+            try:
+                if os.path.exists(list_path):
+                    os.remove(list_path)
+            except Exception:
+                pass
+
+    # 分支 3: 常规导出到文件夹
+    export_mode = dlg.export_mode
     dest_dir = QFileDialog.getExistingDirectory(parent_widget, f"选择导出目标文件夹 ({len(valid)} 个源项目)", "")
     if not dest_dir:
         return {"ok": False, "canceled": True, "msg": "已取消导出"}
@@ -190,17 +467,22 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
                     shutil.copy2(src, _safe_dst(dst_root / src.name))
                     exported_cnt += 1
                 if export_mode in ("jpg", "all"):
-                    img = load_photo_qimage(fp)
-                    if not img.isNull():
-                        if is_rawpy_available() and (is_low_res_raw_preview(img) or is_raw_decode_enabled()):
-                            fused = fuse_raw_with_sooc_color(fp, img, half_size=False)
-                            if not fused.isNull():
-                                img = fused
-                        jpg_dst = _safe_dst(dst_root / f"{src.stem}.jpg")
-                        if img.save(str(jpg_dst), "JPG", 95):
-                            exported_cnt += 1
+                    from album import _find_companion_jpg
+                    companion = _find_companion_jpg(src)
+                    if companion and companion.exists():
+                        shutil.copy2(companion, _safe_dst(dst_root / f"{src.stem}.jpg"))
+                        exported_cnt += 1
+                    else:
+                        img = load_photo_qimage(fp)
+                        if not img.isNull():
+                            if is_rawpy_available() and (is_low_res_raw_preview(img) or is_raw_decode_enabled()):
+                                fused = fuse_raw_with_sooc_color(fp, img, half_size=False)
+                                if not fused.isNull():
+                                    img = fused
+                            jpg_dst = _safe_dst(dst_root / f"{src.stem}.jpg")
+                            if save_qimage_with_exif(img, str(jpg_dst), fp, quality=95):
+                                exported_cnt += 1
             else:
-                # 普通图片：在 jpg / all 模式下直接拷贝导出（若选仅 raw 则跳过纯 jpg）
                 if export_mode in ("jpg", "all"):
                     shutil.copy2(src, _safe_dst(dst_root / src.name))
                     exported_cnt += 1
@@ -208,6 +490,14 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
     finally:
         QApplication.restoreOverrideCursor()
 
+    if exported_cnt > 0:
+        _show_done_location_dialog(
+            parent_widget,
+            "📤 导出完成",
+            f"✅ 成功导出 {exported_cnt} 个文件！\n\n保存目录：\n{dst_root}",
+            str(dst_root),
+            is_file=False,
+        )
     return {"ok": exported_cnt > 0, "count": exported_cnt, "msg": f"成功导出 {exported_cnt} 个文件到 {dst_root.name}"}
 
 # ==============================================================================

@@ -392,9 +392,16 @@ def _patch_xmp_gps(packet: bytes, lat: float, lon: float, alt: float = 0.0) -> b
         elif pat_elem.search(out):
             out = pat_elem.sub(rb"\g<1>" + val_b + rb"\g<3>", out, count=1)
         else:
-            if b"xmlns:exif" not in out:
-                return None
             m = re.search(rb"<rdf:Description\b", out)
+            if not m:
+                return None
+            if b"xmlns:exif" not in out:
+                tag_end0 = out.find(b">", m.end())
+                if tag_end0 < 0:
+                    return None
+                ins0 = tag_end0 - 1 if out[tag_end0 - 1 : tag_end0] == b"/" else tag_end0
+                out = out[:ins0] + b' xmlns:exif="http://ns.adobe.com/exif/1.0/"' + out[ins0:]
+                m = re.search(rb"<rdf:Description\b", out)
             if not m:
                 return None
             tag_end = out.find(b">", m.end())
@@ -439,6 +446,7 @@ def _embed_gps_into_jpg(path: Path, lat: float, lon: float, alt: float) -> bool:
 
 
 def _embed_gps_into_cr3(path: Path, lat: float, lon: float, alt: float) -> bool:
+    from rating_writer import _fit_xmp_exact_len
     data = path.read_bytes()
     if len(data) < 16 or data[4:8] not in (b"ftyp", b"wide", b"moov", b"mdat", b"uuid", b"free"):
         return False
@@ -446,17 +454,14 @@ def _embed_gps_into_cr3(path: Path, lat: float, lon: float, alt: float) -> bool:
         if typ == b"uuid" and data[off + hdr:off + hdr + 16] == XMP_UUID:
             packet = data[off + hdr + 16:off + size]
             new_pkt = _patch_xmp_gps(packet, lat, lon, alt) or build_xmp_packet(0, (lat, lon, alt))
-            new_size = hdr + 16 + len(new_pkt)
-            if hdr == 8:
-                new_box = new_size.to_bytes(4, "big") + b"uuid" + XMP_UUID + new_pkt
-            else:
-                new_box = (1).to_bytes(4, "big") + b"uuid" + new_size.to_bytes(8, "big") + XMP_UUID + new_pkt
+            fitted = _fit_xmp_exact_len(packet, new_pkt)
+            if fitted is None:
+                return False
+            new_box = data[off : off + hdr + 16] + fitted
             ok, _ = _atomic_write(path, data[:off] + new_box + data[off + size:])
             return ok
-    pkt = build_xmp_packet(0, (lat, lon, alt))
-    box = (8 + 16 + len(pkt)).to_bytes(4, "big") + b"uuid" + XMP_UUID + pkt
-    ok, _ = _atomic_write(path, data + box)
-    return ok
+    # 无预留 XMP 填充区时绝不向 CR3 尾部追加盒，仅依赖 gps_cache.json 与导出伴生 .xmp
+    return False
 
 
 def _resolve_cache_dir_for_folder(folder: Path) -> Path:

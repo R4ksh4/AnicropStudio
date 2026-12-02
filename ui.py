@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QTextEdit, QFrame, QMessageBox, QGroupBox, QStackedWidget, QComboBox,
     QTabWidget, QDialog, QApplication
 )
-from PySide6.QtCore import Qt, Signal, QSettings, QUrl, QObject, QRunnable, QThreadPool
+from PySide6.QtCore import Qt, Signal, QSettings, QUrl, QObject, QRunnable, QThreadPool, QTimer
 from PySide6.QtGui import QTextCursor, QDragEnterEvent, QDragMoveEvent, QDragLeaveEvent, QDropEvent, QDesktopServices
 
 from raw_sorter import RawSorterWorker
@@ -373,15 +373,20 @@ class _CacheInfoSignals(QObject):
 class _CacheInfoTask(QRunnable):
     """在线程池中分类统计 thumbs / avatars / meta 缓存占用"""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, parent=None):
         super().__init__()
         self.root = root
-        self.signals = _CacheInfoSignals()
+        self.setAutoDelete(False)
+        self.signals = _CacheInfoSignals(parent)
 
     def run(self):
-        from cache_layout import scan_cache_breakdown
-        stats = scan_cache_breakdown(self.root)
-        self.signals.completed.emit(stats)
+        try:
+            from cache_layout import scan_cache_breakdown
+            stats = scan_cache_breakdown(self.root)
+            if hasattr(self, "signals") and self.signals is not None:
+                self.signals.completed.emit(stats)
+        except (RuntimeError, Exception):
+            pass
 
 
 # ==============================================================================
@@ -1136,7 +1141,7 @@ class SettingsPageWidget(QWidget):
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 6.0.0"
+            APP_VERSION = "Beta 7.0.0"
         lbl_app_info = QLabel(f"Anicrop Studio ({APP_VERSION})")
         lbl_app_info.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         about_layout.addWidget(lbl_app_info)
@@ -1288,7 +1293,8 @@ class SettingsPageWidget(QWidget):
         self._cache_info_running = True
         self._cache_info_refresh_pending = False
         self.lbl_cache_size.setText("当前占用: 正在后台统计...")
-        task = _CacheInfoTask(root)
+        task = _CacheInfoTask(root, parent=self)
+        self._cur_cache_task = task
         task.signals.completed.connect(self._on_cache_info_ready)
         QThreadPool.globalInstance().start(task)
 
@@ -1314,6 +1320,9 @@ class SettingsPageWidget(QWidget):
             f"元数据: {self._fmt_bytes(m_b)} ({m_c})"
         )
         self._cache_info_running = False
+
+        self._cache_info_running = False
+        self._cur_cache_task = None
 
         if self._cache_info_refresh_pending:
             self._cache_info_refresh_pending = False
@@ -1416,7 +1425,7 @@ class MainWindow(QMainWindow):
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 6.0.0"
+            APP_VERSION = "Beta 7.0.0"
         self.setWindowTitle(f"Anicrop Studio - 二次元漫展返图流极客工作台 [{APP_VERSION}]")
         self.resize(1320, 880)
         self.setMinimumSize(1024, 720)

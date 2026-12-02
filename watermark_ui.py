@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QRectF, QPointF, QThread
 from PySide6.QtGui import (
     QPainter, QColor, QFont, QPen, QBrush, QPixmap, QImage,
-    QDragEnterEvent, QDropEvent, QTransform, QPainterPath
+    QDragEnterEvent, QDropEvent, QTransform, QPainterPath, QLinearGradient
 )
 
 
@@ -500,8 +500,10 @@ class WatermarkEngine:
         bpl = img_rgb.bytesPerLine()
         buf = np.frombuffer(img_rgb.bits(), dtype=np.uint8, count=bpl * h).reshape(h, bpl)[:, : w * 3].reshape(h, w, 3)
 
-        small_w = max(32, target_w // 8)
-        small_h = max(32, target_h // 8)
+        # 固定工作长边为 200px (对齐 1600px 预览 // 8)，保证预览与满血导出糊度 100% 一致
+        ref_scale = 200.0 / float(max(1, target_w, target_h))
+        small_w = max(32, int(target_w * ref_scale))
+        small_h = max(32, int(target_h * ref_scale))
         resized = cv2.resize(buf, (small_w, small_h), interpolation=cv2.INTER_AREA)
 
         ksize = int(blur_strength)
@@ -633,7 +635,7 @@ class WatermarkEngine:
             painter.drawImage(card_rect, cur_img)
 
         # 字段与元素渲染
-        if bar_h > 0 or top_header_h > 0:
+        if bar_h > 0 or top_header_h > 0 or style_layout == "overlay_bottom":
             margin_x = max(20, int(ref_dim * 0.035))
 
             cam_str = exif_data.get("camera", "Camera")
@@ -672,19 +674,23 @@ class WatermarkEngine:
                     fm = painter.fontMetrics()
                     cam_txt_w = fm.horizontalAdvance(cam_txt)
 
-                    total_header_w = badge_w + 14 + cam_txt_w
+                    measured_logo_w = cls.measure_brand_logo_width(painter, brand, badge_w, badge_h, custom_p)
+                    eff_logo_w = measured_logo_w if measured_logo_w > 0 else badge_w
+                    gap_hdr = 12.0 * scale_k
+                    total_header_w = eff_logo_w + gap_hdr + cam_txt_w
                     start_hx = (canvas_w - total_header_w) / 2.0
-                    header_y = max(6.0, (img_y - top_header_h) / 2.0)
+                    header_y = max(6.0 * scale_k, (img_y - top_header_h) / 2.0)
 
-                    logo_rect = QRectF(start_hx, header_y + (top_header_h - badge_h) / 2.0, badge_w, badge_h)
+                    logo_rect = QRectF(start_hx, header_y + (top_header_h - badge_h) / 2.0, eff_logo_w, badge_h)
                     drawn_w = cls.draw_brand_logo(painter, brand, logo_rect, is_dark_bg, custom_p)
 
-                    actual_txt_x = start_hx + (drawn_w if drawn_w > 0 else badge_w) + 12
-                    txt_rect = QRectF(actual_txt_x, header_y, cam_txt_w + 50, top_header_h)
+                    actual_txt_x = start_hx + (drawn_w if drawn_w > 0 else eff_logo_w) + gap_hdr
+                    txt_rect = QRectF(actual_txt_x, header_y, cam_txt_w + 50.0 * scale_k, top_header_h)
 
                     if bg_type == "blur":
+                        sh_off = max(1.0, 1.2 * scale_k)
                         painter.setPen(QColor(0, 0, 0, 160))
-                        painter.drawText(txt_rect.adjusted(1, 1, 1, 1), Qt.AlignVCenter | Qt.AlignLeft, cam_txt)
+                        painter.drawText(txt_rect.adjusted(sh_off, sh_off, sh_off, sh_off), Qt.AlignVCenter | Qt.AlignLeft, cam_txt)
 
                     painter.setPen(t_col)
                     painter.drawText(txt_rect, Qt.AlignVCenter | Qt.AlignLeft, cam_txt)
@@ -731,10 +737,13 @@ class WatermarkEngine:
 
                         painter.save()
                         if is_liquid_mode:
-                            # 1. 悬浮微发光外阴影
+                            # 1. 悬浮微发光外阴影 (按 scale_k 等比放大)
                             painter.setPen(Qt.NoPen)
                             painter.setBrush(QColor(0, 0, 0, int(52 * (1.0 - pill_alpha_pct * 0.3))))
-                            painter.drawRoundedRect(pr.adjusted(-1, 2, 1, 4), pill_radius + 1, pill_radius + 1)
+                            painter.drawRoundedRect(
+                                pr.adjusted(-1.0 * scale_k, 2.0 * scale_k, 1.0 * scale_k, 4.0 * scale_k),
+                                pill_radius + 1.0 * scale_k, pill_radius + 1.0 * scale_k
+                            )
 
                             # 2. 液体半透明透光底色 (由 pill_alpha 动态控制)
                             pill_base_col = QColor(pill_bg_hex)
@@ -768,7 +777,7 @@ class WatermarkEngine:
                         f_val.setPixelSize(max(8, int(pill_h * 0.38)))
                         f_val.setBold(True)
                         painter.setFont(f_val)
-                        val_rect = QRectF(px, pill_y + 2, pill_w, pill_h * 0.52)
+                        val_rect = QRectF(px, pill_y + 2.0 * scale_k, pill_w, pill_h * 0.52)
                         if use_txt_shadow:
                             painter.setPen(QColor(0, 0, 0, 150))
                             painter.drawText(val_rect.adjusted(txt_shadow_off, txt_shadow_off, txt_shadow_off, txt_shadow_off), Qt.AlignCenter, val)
@@ -876,6 +885,104 @@ class WatermarkEngine:
                         painter.setPen(sub_col)
                         painter.drawText(QPointF(p_x, p_base_y), p_txt)
 
+            # ==========================================================
+            # 分支 B-2: 视频 16:9 居中画框（水印直接悬浮在照片底部内侧）
+            # ==========================================================
+            elif style_layout == "overlay_bottom":
+                # 1. 照片底部 18% 轻柔暗角渐变托底，保证白字在亮色衣服上也清晰锐利
+                vig_h = card_rect.height() * 0.18
+                vig_rect = QRectF(card_rect.left(), card_rect.bottom() - vig_h, card_rect.width(), vig_h)
+                vig_grad = QLinearGradient(vig_rect.left(), vig_rect.top(), vig_rect.left(), vig_rect.bottom())
+                vig_grad.setColorAt(0.0, QColor(0, 0, 0, 0))
+                vig_grad.setColorAt(1.0, QColor(0, 0, 0, 125))
+                painter.save()
+                if corner_radius > 0:
+                    vp = QPainterPath()
+                    vp.addRoundedRect(card_rect, corner_radius, corner_radius)
+                    painter.setClipPath(vp)
+                painter.fillRect(vig_rect, QBrush(vig_grad))
+                painter.restore()
+
+                shadow_off = max(1.0, 1.5 * scale_k)
+                has_params_line = bool(cfg.get("params_show", False))
+                row1_cy = card_rect.bottom() - ref_dim * (0.095 if has_params_line else 0.075)
+                row2_cy = card_rect.bottom() - ref_dim * 0.048
+
+                show_logo = cfg.get("logo_show", True)
+                show_cam = cfg.get("camera_show", True)
+
+                logo_size_pct = cfg.get("logo_size", 72) / 100.0
+                logo_h = max(16, int(ref_dim * 0.048 * logo_size_pct))
+                logo_w_max = int(logo_h * 2.8)
+                custom_p = cfg.get("logo_custom_path", "")
+                actual_logo_w = cls.measure_brand_logo_width(painter, brand, logo_w_max, logo_h, custom_p) if show_logo else 0.0
+
+                cam_tpl = cfg.get("camera_text", "{camera}")
+                cam_txt = (cam_tpl.replace("{brand}", brand)
+                                  .replace("{camera}", cam_str)
+                                  .replace("{lens}", lens_str)
+                                  .replace("{focal}", focal_str)
+                                  .replace("{aperture}", ap_str)
+                                  .replace("{shutter}", shutter_str)
+                                  .replace("{iso}", iso_str)
+                                  .replace("{date}", date_str)
+                                  .replace("|", "  |  ")).strip()
+                f_cam = QFont(cfg.get("camera_font", "Segoe UI"))
+                f_cam.setPixelSize(max(10, int(ref_dim * 0.02 * (cfg.get("camera_size", 19) / 14.0))))
+                f_cam.setBold(cfg.get("camera_bold", True))
+                painter.setFont(f_cam)
+                fm_cam = painter.fontMetrics()
+                cam_tw = float(fm_cam.horizontalAdvance(cam_txt)) if (show_cam and cam_txt) else 0.0
+
+                gap_r1 = max(10.0, ref_dim * 0.012) if (actual_logo_w > 0 and cam_tw > 0) else 0.0
+                total_r1_w = actual_logo_w + gap_r1 + cam_tw
+                start_r1_x = card_rect.center().x() - total_r1_w / 2.0
+
+                if show_logo and actual_logo_w > 0:
+                    l_ox = int(cfg.get("logo_offset_x", 0) * scale_k)
+                    l_oy = int(cfg.get("logo_offset_y", 0) * scale_k)
+                    logo_rect = QRectF(start_r1_x + l_ox, row1_cy - logo_h / 2.0 + l_oy, actual_logo_w, logo_h)
+                    cls.draw_brand_logo(painter, brand, logo_rect, True, custom_p)
+
+                if show_cam and cam_tw > 0:
+                    c_ox = int(cfg.get("camera_offset_x", 0) * scale_k)
+                    c_oy = int(cfg.get("camera_offset_y", 0) * scale_k)
+                    cam_x = start_r1_x + actual_logo_w + gap_r1 + c_ox
+                    cam_base_y = row1_cy + (fm_cam.ascent() - fm_cam.descent()) / 2.0 + c_oy
+                    painter.setPen(QColor(0, 0, 0, 180))
+                    painter.drawText(QPointF(cam_x + shadow_off, cam_base_y + shadow_off), cam_txt)
+                    painter.setPen(QColor(text_hex))
+                    painter.drawText(QPointF(cam_x, cam_base_y), cam_txt)
+
+                if cfg.get("params_show", True):
+                    p_tpl = cfg.get("params_text", "{focal}  {aperture}  {shutter}  {iso}")
+                    p_txt = (p_tpl.replace("{brand}", brand)
+                                  .replace("{camera}", cam_str)
+                                  .replace("{lens}", lens_str)
+                                  .replace("{focal}", focal_str)
+                                  .replace("{aperture}", ap_str)
+                                  .replace("{shutter}", shutter_str)
+                                  .replace("{iso}", iso_str)
+                                  .replace("{date}", date_str)
+                                  .replace("|", "  |  ")).strip()
+                    if p_txt:
+                        f_p = QFont(cfg.get("params_font", "Segoe UI"))
+                        f_p.setPixelSize(max(9, int(ref_dim * 0.02 * (cfg.get("params_size", 12) / 14.0))))
+                        f_p.setBold(cfg.get("params_bold", False))
+                        painter.setFont(f_p)
+                        fm_p = painter.fontMetrics()
+                        p_tw = float(fm_p.horizontalAdvance(p_txt))
+                        p_ox = int(cfg.get("params_offset_x", 0) * scale_k)
+                        p_oy = int(cfg.get("params_offset_y", 0) * scale_k)
+                        p_x = card_rect.center().x() - p_tw / 2.0 + p_ox
+                        p_base_y = row2_cy + (fm_p.ascent() - fm_p.descent()) / 2.0 + p_oy
+                        painter.setPen(QColor(0, 0, 0, 180))
+                        painter.drawText(QPointF(p_x + shadow_off, p_base_y + shadow_off), p_txt)
+                        sub_w = QColor(text_hex)
+                        sub_w.setAlpha(215)
+                        painter.setPen(sub_w)
+                        painter.drawText(QPointF(p_x, p_base_y), p_txt)
+            
             # ==========================================================
             # 分支 B: 5 大独立图层系统 (适用于你的 4 套定制预设)
             # ==========================================================
@@ -1274,6 +1381,71 @@ class WatermarkPageWidget(QWidget):
             "params_font": "Segoe UI",
             "params_bold": True,
             "params_size": 16,
+            "params_offset_x": 0,
+            "params_offset_y": 0,
+            "date_show": False,
+            "date_text": "{date}",
+            "date_align": "center",
+            "date_font": "Segoe UI",
+            "date_bold": False,
+            "date_size": 10,
+            "date_offset_x": 0,
+            "date_offset_y": 0
+        },
+
+        # ==================== 2. 横屏预设 ====================
+        "video_16_9": {
+            "name": "🎬 视频 (16:9 居中画框流)",
+            "image_rotation": 0,
+            "canvas_rotation": 0,
+            "frame_mode": "surround",
+            "style_layout": "overlay_bottom",
+            "ratio_mode": "16:9",
+            "bar_height_ratio": 0,
+            "padding_h_ratio": 0,
+            "padding_v_ratio": 4,
+            "corner_radius": 0,
+            "shadow_blur": 55,
+            "bg_type": "blur",
+            "bg_color": "#000000",
+            "text_color": "#FFFFFF",
+            "blur_strength": 58,
+            "mask_alpha": 42,
+            "logo_show": True,
+            "logo_align": "center",
+            "logo_custom_path": "",
+            "logo_size": 100,
+            "logo_offset_x": 0,
+            "logo_offset_y": 0,
+            "pill_alpha": 75,
+            "pill_corner_radius": 20,
+            "pill_size_scale": 100,
+            "pill_border_width": 2,
+            "pill_border_color": "#D4D4D8",
+            "pill_bg_color": "#FFFFFF",
+            "pill_text_color": "#18181B",
+            "camera_show": True,
+            "camera_text": "{camera}",
+            "camera_align": "center",
+            "camera_font": "Segoe UI",
+            "camera_bold": True,
+            "camera_size": 18,
+            "camera_offset_x": 0,
+            "camera_offset_y": 0,
+            "lens_show": False,
+            "lens_text": "{lens}",
+            "lens_align": "center",
+            "lens_font": "Segoe UI",
+            "lens_bold": False,
+            "lens_size": 11,
+            "lens_offset_x": 0,
+            "lens_offset_y": 0,
+            "params_show": False,
+            "params_text": "{focal}  {aperture}  {shutter}  {iso}",
+            "params_align": "center",
+            "params_font": "Segoe UI",
+            "params_bold": False,
+            "params_size": 12,
             "params_offset_x": 0,
             "params_offset_y": 0,
             "date_show": False,
