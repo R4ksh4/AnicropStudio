@@ -1,19 +1,24 @@
 from watermark_ui import WatermarkPageWidget
 from inpaint_ui import InpaintPageWidget
 from airlink_ui import AirLinkPageWidget
+from photo_converter_ui import PhotoConverterPageWidget
 from boot_flash import BootFlash
 import sys
 import os
 import shutil
+import math
 from pathlib import Path
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QLineEdit, QPushButton, QFileDialog, QCheckBox, QProgressBar, QSlider,
     QTextEdit, QFrame, QMessageBox, QGroupBox, QStackedWidget, QComboBox,
-    QTabWidget, QDialog, QApplication
+    QTabWidget, QDialog, QApplication, QSizePolicy, QDoubleSpinBox
 )
-from PySide6.QtCore import Qt, Signal, QSettings, QUrl, QObject, QRunnable, QThreadPool, QTimer
-from PySide6.QtGui import QTextCursor, QDragEnterEvent, QDragMoveEvent, QDragLeaveEvent, QDropEvent, QDesktopServices
+from PySide6.QtCore import Qt, Signal, QSettings, QUrl, QObject, QRunnable, QThreadPool, QTimer, QPointF, QSize
+from PySide6.QtGui import (
+    QTextCursor, QDragEnterEvent, QDragMoveEvent, QDragLeaveEvent, QDropEvent,
+    QDesktopServices, QPainter, QColor, QFont, QFontMetricsF, QImage
+)
 
 from raw_sorter import RawSorterWorker
 from album import (
@@ -23,6 +28,7 @@ from album import (
 from indicator_sphere import IndicatorSphere
 from splash_overlay import SplashOverlay
 from clipboard_wheel import TacticalClipboardController
+from lens_badge import badge_color, detect_lens_badge, format_lens_rich_html
 
 DARK_STYLE_SHEET = """
 QMainWindow {
@@ -341,6 +347,94 @@ class LogConsole(QTextEdit):
         color = color_map.get(level.upper(), "#d4d4d8")
         self.append(f'<span style="color: {color};">{text}</span>')
         self.moveCursor(QTextCursor.End)
+
+
+class LensBadgeLabel(QLabel):
+    """原生 QLabel 镜头徽章：与右侧参数值共用字体、字重、颜色和 ClearType 渲染。
+
+    整行只保留一种字体；红 L 仅通过同一段富文本改变颜色，不再自行离屏绘制，
+    因此不会出现镜头行发灰、发虚、与参数栏清晰度不一致的问题。
+    """
+
+    def __init__(
+        self,
+        text: str = "--",
+        default_color: str = "#ffffff",
+        font_size_px: int = 11,
+        badge_size_delta: int = 0,
+        badge_y_offset: float = 0.0,
+        is_light_bg: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._lens_text = ""
+        self._default_color = default_color
+        self._font_size_px = max(1, int(font_size_px))
+        self._is_light_bg = bool(is_light_bg)
+        self._badge_size_delta = int(badge_size_delta)
+        self._badge_y_offset = float(badge_y_offset)
+        self._badge_span = None
+        self._badge_kind = None
+        self._badge_color = default_color
+
+        self.setObjectName("LensBadgeLabel")
+        self.setTextFormat(Qt.RichText)
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setTextInteractionFlags(Qt.NoTextInteraction)
+        self._apply_native_style()
+        self.set_lens_text(text)
+
+    def _apply_native_style(self):
+        # 与 add_prop() 里的参数值 QLabel 完全同源：Segoe UI / 11px / 600 / 纯白。
+        self.setStyleSheet(
+            f"QLabel#LensBadgeLabel {{ color: {self._default_color}; font-size: {self._font_size_px}px; "
+            "font-weight: 600; font-family: 'Segoe UI', 'Consolas', sans-serif; "
+            "background: transparent; border: none; }"
+        )
+
+    def _render_native_text(self):
+        super().setText(format_lens_rich_html(
+            self._lens_text,
+            default_color=self._default_color,
+            is_light_bg=self._is_light_bg,
+        ))
+
+    def set_lens_text(self, lens_str: str):
+        s = str(lens_str or "--")
+        badge = detect_lens_badge(s)
+        span = badge.get("span") if badge else None
+        kind = badge.get("kind") if badge else None
+        col = badge_color(badge, is_light_bg=self._is_light_bg) if badge else self._default_color
+        if s == self._lens_text and span == self._badge_span and kind == self._badge_kind and col == self._badge_color:
+            return
+        self._lens_text = s
+        self._badge_span = span
+        self._badge_kind = kind
+        self._badge_color = col
+        self._render_native_text()
+
+    def setText(self, text: str):
+        self.set_lens_text(text)
+
+    def text(self) -> str:
+        return self._lens_text
+
+    def set_default_color(self, color: str):
+        if color != self._default_color:
+            self._default_color = color
+            if self._badge_span is None:
+                self._badge_color = color
+            self._apply_native_style()
+            self._render_native_text()
+
+    def set_font_pixel_size(self, px: int):
+        px = max(1, int(px))
+        if px != self._font_size_px:
+            self._font_size_px = px
+            self._apply_native_style()
+            self._render_native_text()
 
 
 class _KeyCaptureDialog(QDialog):
@@ -711,6 +805,79 @@ class SettingsPageWidget(QWidget):
         h_exp3.addWidget(self.edit_name_raw)
         eb_layout.addLayout(h_exp3)
 
+        # 导出相对路径通配符模板 (带问号气泡示例)
+        h_tpl = QHBoxLayout()
+        h_tpl.setSpacing(6)
+        h_tpl.addWidget(QLabel("📁 导出相对路径模板 (支持通配符):"))
+
+        lbl_help_tpl = QLabel("?")
+        lbl_help_tpl.setFixedSize(15, 15)
+        lbl_help_tpl.setAlignment(Qt.AlignCenter)
+        lbl_help_tpl.setCursor(Qt.PointingHandCursor)
+        lbl_help_tpl.setStyleSheet("""
+            QLabel {
+                color: #71717a;
+                border: 1px solid #71717a;
+                border-radius: 7px;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 10px;
+                font-weight: bold;
+                background-color: transparent;
+            }
+            QLabel:hover {
+                color: #38bdf8;
+                border-color: #38bdf8;
+                background-color: rgba(56, 189, 248, 25);
+            }
+        """)
+
+        def _on_tpl_help_press(event):
+            if event.button() == Qt.LeftButton:
+                event.accept()
+                return
+            QLabel.mousePressEvent(lbl_help_tpl, event)
+
+        def _on_tpl_help_release(event):
+            if event.button() == Qt.LeftButton:
+                from PySide6.QtCore import QPoint, QRect
+                from PySide6.QtWidgets import QToolTip
+                event.accept()
+                def _pop_tip():
+                    pt = lbl_help_tpl.mapToGlobal(QPoint(lbl_help_tpl.width() // 2, lbl_help_tpl.height() + 4))
+                    QToolTip.showText(pt, lbl_help_tpl.toolTip(), lbl_help_tpl, QRect(), 15000)
+                QTimer.singleShot(0, _pop_tip)
+                return
+            QLabel.mouseReleaseEvent(lbl_help_tpl, event)
+
+        lbl_help_tpl.mousePressEvent = _on_tpl_help_press
+        lbl_help_tpl.mouseReleaseEvent = _on_tpl_help_release
+        lbl_help_tpl.setToolTip(
+            "💡 导出子路径通配符常见示例：\n\n"
+            "• 默认独立角色目录：\n"
+            "  {coser_name}  ➔  流萤\n\n"
+            "• 按当天日期分层建夹：\n"
+            "  {date}/{coser_name}  ➔  2026.12.30/流萤\n\n"
+            "• 角色名拼接日期后缀：\n"
+            "  {coser_name}_{date}  ➔  流萤_2026.12.30\n\n"
+            "• 年份与月份分层归档：\n"
+            "  {year}/{month}/{coser_name}  ➔  2026/12/流萤\n\n"
+            "支持的通配符变量：\n"
+            "• {coser_name} 或 {name}：输入的角色名 / Coser 名称\n"
+            "• {date}：完整年月日 (YYYY.MM.DD)\n"
+            "• {year}、{month}、{day}：单独的年、月、日\n\n"
+            "注：模板中使用 / 或 \\ 会自动为你创建多层嵌套子文件夹。"
+        )
+        h_tpl.addWidget(lbl_help_tpl)
+
+        self.edit_path_template = QLineEdit("{coser_name}")
+        self.edit_path_template.setPlaceholderText("默认为 {coser_name}，支持 {date}/{coser_name} 等")
+        h_tpl.addWidget(self.edit_path_template, stretch=1)
+        eb_layout.addLayout(h_tpl)
+
+        lbl_tpl_hint = QLabel("💡 可用通配符：{coser_name} 或 {name} (角色名)、{date} (年月日)、{year}、{month}、{day}；支持使用 / 自动创建多层子目录。")
+        lbl_tpl_hint.setStyleSheet("color: #71717a; font-size: 11px;")
+        eb_layout.addWidget(lbl_tpl_hint)
+
         # 分割线
         sep_exp = QFrame()
         sep_exp.setFrameShape(QFrame.HLine)
@@ -737,7 +904,44 @@ class SettingsPageWidget(QWidget):
         h_def_remote.addWidget(btn_b_def_remote)
         eb_layout.addLayout(h_def_remote)
 
-        hint_exp = QLabel("💡 提示：取消勾选则导出时不生成该项；名字与默认路径可随时定制并即时记忆。")
+        # 分割线
+        sep_jpg = QFrame()
+        sep_jpg.setFrameShape(QFrame.HLine)
+        sep_jpg.setStyleSheet("border-top: 1px solid #27272f; max-height: 1px;")
+        eb_layout.addWidget(sep_jpg)
+
+        # 4. 导出图片体积超限提醒（默认关闭；打开后仅提醒，不自动压缩）
+        self.cb_export_size_warn = QCheckBox("🔔 导出时检测图片体积上限（仅提醒，不自动压缩）")
+        eb_layout.addWidget(self.cb_export_size_warn)
+
+        h_exp_max = QHBoxLayout()
+        h_exp_max.addWidget(QLabel("最大图片大小提醒阈值:"))
+        self.spin_export_max_mb = QDoubleSpinBox()
+        self.spin_export_max_mb.setRange(0.2, 500.0)
+        self.spin_export_max_mb.setSingleStep(1.0)
+        self.spin_export_max_mb.setDecimals(1)
+        self.spin_export_max_mb.setValue(30.0)
+        self.spin_export_max_mb.setSuffix(" MB")
+        self.spin_export_max_mb.setFixedWidth(100)
+        self.spin_export_max_mb.setStyleSheet("""
+            QDoubleSpinBox {
+                background-color: #141418;
+                border: 1px solid #3f3f46;
+                border-radius: 4px;
+                padding: 4px 8px;
+                color: #38bdf8;
+                font-size: 12px;
+                font-weight: bold;
+                min-height: 22px;
+            }
+            QDoubleSpinBox:focus { border: 1px solid #38bdf8; }
+            QDoubleSpinBox:disabled { color: #52525b; border-color: #27272f; }
+        """)
+        h_exp_max.addWidget(self.spin_export_max_mb)
+        h_exp_max.addStretch()
+        eb_layout.addLayout(h_exp_max)
+
+        hint_exp = QLabel("💡 提示：默认关闭；开启后导出完成时仅提醒超出上限的图片（不会自动压缩或改动原图）。需要压缩或转格式请前往「🔄 照片转换」页。")
         hint_exp.setStyleSheet("color: #71717a; font-size: 11px;")
         eb_layout.addWidget(hint_exp)
 
@@ -754,12 +958,35 @@ class SettingsPageWidget(QWidget):
         self.edit_def_work_dir.setText(str(_st_exp.value("last_work_root_dir", "")))
         self.edit_def_remote_dir.setText(str(_st_exp.value("export_remote_path", "")))
 
+        saved_warn_on = _st_exp.value("export_size_warn_enabled", False, type=bool)
+        try:
+            saved_max_mb = max(0.2, min(500.0, float(_st_exp.value("export_jpg_max_mb", 30.0))))
+        except (TypeError, ValueError):
+            saved_max_mb = 30.0
+
+        self.cb_export_size_warn.setChecked(saved_warn_on)
+        self.spin_export_max_mb.setValue(saved_max_mb)
+        self.spin_export_max_mb.setEnabled(saved_warn_on)
+
+        def _on_toggle_size_warn(v: bool):
+            QSettings("AnicropGeeks", "AnicropStudio").setValue("export_size_warn_enabled", bool(v))
+            self.spin_export_max_mb.setEnabled(bool(v))
+
+        self.cb_export_size_warn.toggled.connect(_on_toggle_size_warn)
+        self.spin_export_max_mb.valueChanged.connect(
+            lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_jpg_max_mb", float(v))
+        )
+
         self.cb_exp_all.toggled.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_enable_all_jpg", v))
         self.edit_name_all.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_name_all_jpg", v.strip() or "jpg"))
         self.cb_exp_sel.toggled.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_enable_selected_jpg", v))
         self.edit_name_sel.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_name_selected_jpg", v.strip() or "jpg2"))
         self.cb_exp_raw.toggled.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_enable_raw", v))
         self.edit_name_raw.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_name_raw", v.strip() or "cr3"))
+
+        saved_tpl = str(_st_exp.value("export_path_template", "{coser_name}")) or "{coser_name}"
+        self.edit_path_template.setText(saved_tpl)
+        self.edit_path_template.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_path_template", v.strip() or "{coser_name}"))
 
         self.edit_def_work_dir.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("last_work_root_dir", v.strip()))
         self.edit_def_remote_dir.textChanged.connect(lambda v: QSettings("AnicropGeeks", "AnicropStudio").setValue("export_remote_path", v.strip()))
@@ -876,6 +1103,10 @@ class SettingsPageWidget(QWidget):
         # ---------------- 子页 2: RAW 分流调度工具 ----------------
         sorter_page = self._build_sorter_tab()
         self.settings_tabs.addTab(sorter_page, "⚡ RAW 分流归档")
+
+        # ---------------- 子页 3: 照片格式转换与压缩 ----------------
+        self.converter_page = PhotoConverterPageWidget(self)
+        self.settings_tabs.addTab(self.converter_page, "🔄 照片转换")
 
         # ---------------- 子页 3: 快捷键自定义 ----------------
         shortcut_page = self._build_shortcut_page()
@@ -1141,7 +1372,7 @@ class SettingsPageWidget(QWidget):
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 7.0.0"
+            APP_VERSION = "Beta 8.0.0"
         lbl_app_info = QLabel(f"Anicrop Studio ({APP_VERSION})")
         lbl_app_info.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
         about_layout.addWidget(lbl_app_info)
@@ -1425,7 +1656,7 @@ class MainWindow(QMainWindow):
         try:
             from main import APP_VERSION
         except Exception:
-            APP_VERSION = "Beta 7.0.0"
+            APP_VERSION = "Beta 8.0.0"
         self.setWindowTitle(f"Anicrop Studio - 二次元漫展返图流极客工作台 [{APP_VERSION}]")
         self.resize(1320, 880)
         self.setMinimumSize(1024, 720)
@@ -1554,10 +1785,17 @@ class MainWindow(QMainWindow):
         self.lbl_exif_camera.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 13px;")
         gear_box.addWidget(self.lbl_exif_camera)
 
-        self.lbl_exif_lens = QLabel("--")
-        self.lbl_exif_lens.setWordWrap(True)
-        self.lbl_exif_lens.setStyleSheet("color: #f4f4f5; font-size: 11px;")
-        gear_box.addWidget(self.lbl_exif_lens)
+        lens_row = QHBoxLayout()
+        lens_row.setContentsMargins(0, 0, 0, 0)
+        lens_row.setSpacing(6)
+        self.lbl_exif_lens = LensBadgeLabel("--", default_color="#ffffff", font_size_px=11, is_light_bg=False)
+        lens_row.addWidget(self.lbl_exif_lens, 1)
+        self.lbl_exif_lens_badge = QLabel("")
+        self.lbl_exif_lens_badge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.lbl_exif_lens_badge.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.lbl_exif_lens_badge.setVisible(False)
+        lens_row.addWidget(self.lbl_exif_lens_badge, 0, Qt.AlignTop)
+        gear_box.addLayout(lens_row)
         exif_vlayout.addLayout(gear_box)
 
         sep = QFrame()
@@ -1719,10 +1957,47 @@ class MainWindow(QMainWindow):
         }
         self.rail_title.setText(title_map.get(index, "📌 空间看板"))
         
+    def _refresh_lens_cert_badge(self, lens_str: str):
+        badge = detect_lens_badge(lens_str)
+        if not badge:
+            self.lbl_exif_lens_badge.setVisible(False)
+            return
+
+        kind = badge.get("kind", "")
+        badge_map = {
+            "canon_l":    ("L",     "#F01E40"),
+            "sony_gm":    ("GM",    "#F97316"),
+            "sony_g":     ("G",     "#CBD5E1"),
+            "nikon_s":    ("S",     "#FACC15"),
+            "nikon_gold": ("金圈",  "#FACC15"),
+            "fuji_red":   ("XF",    "#F01E40"),
+            "sigma_art":  ("Art",   "#E4E4E7"),
+            "leica":      ("Leica", "#F01E40"),
+        }
+        text, fg_hex = badge_map.get(kind, (badge.get("label", ""), badge_color(badge, False)))
+        f = self.lbl_exif_lens_badge.font()
+        f.setStyleStrategy(QFont.NoSubpixelAntialias)
+        self.lbl_exif_lens_badge.setFont(f)
+        self.lbl_exif_lens_badge.setText(text)
+        self.lbl_exif_lens_badge.setStyleSheet(
+            f"QLabel {{"
+            f"  background-color: transparent;"
+            f"  border: none;"
+            f"  padding: 0px 2px;"
+            f"  color: {fg_hex};"
+            f"  font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif;"
+            f"  font-size: 12px;"
+            f"  font-weight: bold;"
+            f"}}"
+        )
+        self.lbl_exif_lens_badge.adjustSize()
+        self.lbl_exif_lens_badge.setVisible(True)
+
     def _on_photo_selected(self, file_path: str, idx: int, total: int):
         exif = parse_photo_exif(file_path)
         self.lbl_exif_camera.setText(exif['camera'])
-        self.lbl_exif_lens.setText(exif['lens'])
+        self.lbl_exif_lens.set_lens_text(exif['lens'])
+        self._refresh_lens_cert_badge(exif['lens'])
         self.val_exif_aperture.setText(exif['aperture'])
         self.val_exif_shutter.setText(exif['shutter'])
         self.val_exif_iso.setText(exif['iso'])
@@ -1740,40 +2015,187 @@ class MainWindow(QMainWindow):
         self.page_darkroom.load_from_gallery(selected_photos, thumb_cache, source_dir)
         self._switch_tab(1)
 
+    def _win32_enter_borderless_fullscreen(self) -> bool:
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.c_ulong),
+                    ("rcMonitor", _RECT),
+                    ("rcWork", _RECT),
+                    ("dwFlags", ctypes.c_ulong),
+                ]
+
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(_RECT)]
+            user32.GetWindowRect.restype = wintypes.BOOL
+            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.MonitorFromWindow.restype = wintypes.HMONITOR
+            user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            hwnd = wintypes.HWND(int(self.winId()))
+            GWL_STYLE = -16
+            GWL_EXSTYLE = -20
+            WS_CAPTION = 0x00C00000
+            WS_THICKFRAME = 0x00040000
+            WS_MINIMIZEBOX = 0x00020000
+            WS_MAXIMIZEBOX = 0x00010000
+            WS_SYSMENU = 0x00080000
+            WS_EX_DLGMODALFRAME = 0x00000001
+            WS_EX_WINDOWEDGE = 0x00000100
+            WS_EX_CLIENTEDGE = 0x00000200
+            WS_EX_STATICEDGE = 0x00020000
+            MONITOR_DEFAULTTONEAREST = 2
+            SWP_FRAMECHANGED = 0x0020
+            SWP_SHOWWINDOW = 0x0040
+            SWP_NOOWNERZORDER = 0x0200
+
+            prev_style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            prev_exstyle = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            prev_rect = _RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(prev_rect)):
+                return False
+
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return False
+
+            self._win32_fs_saved = (
+                prev_style,
+                prev_exstyle,
+                (prev_rect.left, prev_rect.top, prev_rect.right, prev_rect.bottom),
+            )
+
+            chrome_mask = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU
+            ex_chrome_mask = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
+            user32.SetWindowLongW(hwnd, GWL_STYLE, prev_style & ~chrome_mask)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, prev_exstyle & ~ex_chrome_mask)
+
+            mr = mi.rcMonitor
+            user32.SetWindowPos(
+                hwnd,
+                wintypes.HWND(0),
+                mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+            return True
+        except Exception:
+            self._win32_fs_saved = None
+            return False
+
+    def _win32_exit_borderless_fullscreen(self) -> bool:
+        saved = getattr(self, "_win32_fs_saved", None)
+        if os.name != "nt" or not saved:
+            return False
+        self._win32_fs_saved = None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            hwnd = wintypes.HWND(int(self.winId()))
+            GWL_STYLE = -16
+            GWL_EXSTYLE = -20
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            SWP_SHOWWINDOW = 0x0040
+            SWP_NOOWNERZORDER = 0x0200
+
+            prev_style, prev_exstyle, (l, t, r, b) = saved
+            user32.SetWindowLongW(hwnd, GWL_STYLE, prev_style)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, prev_exstyle)
+            user32.SetWindowPos(
+                hwnd,
+                wintypes.HWND(0),
+                l, t, r - l, b - t,
+                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+            return True
+        except Exception:
+            return False
+
     def _toggle_cinema_fullscreen(self):
         if not self.is_cinema_mode:
             self.is_cinema_mode = True
             self.prev_window_state = self.windowState()
             self.prev_geometry = self.geometry()
 
-            self.top_nav.setVisible(False)
-            self.left_rail.setVisible(False)
-            self.toolbar_stack.setVisible(False)
-            self.body_layout.setContentsMargins(0, 0, 0, 0)
+            self.setUpdatesEnabled(False)
+            try:
+                self.top_nav.setVisible(False)
+                self.left_rail.setVisible(False)
+                self.toolbar_stack.setVisible(False)
+                self.body_layout.setContentsMargins(0, 0, 0, 0)
 
-            self.showFullScreen()
-            if self.stack.currentIndex() == 0:
-                self.page_album.photo_viewer.set_pure_fullscreen_mode(True)
-            elif self.stack.currentIndex() == 1:
-                self.page_darkroom.photo_viewer.set_pure_fullscreen_mode(True)
+                if not self._win32_enter_borderless_fullscreen():
+                    self.showFullScreen()
+
+                if self.stack.currentIndex() == 0:
+                    self.page_album.photo_viewer.set_pure_fullscreen_mode(True)
+                elif self.stack.currentIndex() == 1:
+                    self.page_darkroom.photo_viewer.set_pure_fullscreen_mode(True)
+            finally:
+                self.setUpdatesEnabled(True)
+                self.update()
         else:
             self.is_cinema_mode = False
-            self.top_nav.setVisible(True)
-            self.left_rail.setVisible(True)
-            self.toolbar_stack.setVisible(True)
-            self.body_layout.setContentsMargins(8, 4, 8, 8)
+            self.setUpdatesEnabled(False)
+            try:
+                if not self._win32_exit_borderless_fullscreen():
+                    if bool(self.prev_window_state & Qt.WindowMaximized):
+                        self.showMaximized()
+                    else:
+                        self.showNormal()
+                        if hasattr(self, 'prev_geometry') and self.prev_geometry:
+                            self.setGeometry(self.prev_geometry)
 
-            if bool(self.prev_window_state & Qt.WindowMaximized):
-                self.showMaximized()
-            else:
-                self.showNormal()
-                if hasattr(self, 'prev_geometry') and self.prev_geometry:
-                    self.setGeometry(self.prev_geometry)
+                self.top_nav.setVisible(True)
+                self.left_rail.setVisible(True)
+                self.toolbar_stack.setVisible(self.stack.currentIndex() < 2)
+                self.body_layout.setContentsMargins(8, 4, 8, 8)
 
-            if self.stack.currentIndex() == 0:
-                self.page_album.photo_viewer.set_pure_fullscreen_mode(False)
-            elif self.stack.currentIndex() == 1:
-                self.page_darkroom.photo_viewer.set_pure_fullscreen_mode(False)
+                if self.stack.currentIndex() == 0:
+                    self.page_album.photo_viewer.set_pure_fullscreen_mode(False)
+                elif self.stack.currentIndex() == 1:
+                    self.page_darkroom.photo_viewer.set_pure_fullscreen_mode(False)
+            finally:
+                self.setUpdatesEnabled(True)
+                self.update()
 
     def _on_viewer_active_changed(self, active: bool):
         if self.is_cinema_mode:
@@ -1781,3 +2203,103 @@ class MainWindow(QMainWindow):
         else:
             if self.stack.currentIndex() < 2:
                 self.toolbar_stack.setVisible(True)
+
+    def _shutdown_all_services(self):
+        if getattr(self, "_services_shut_down", False):
+            return
+        self._services_shut_down = True
+
+        # 1. 停止状态球定时器
+        try:
+            if hasattr(self, "indicator") and self.indicator and hasattr(self.indicator, "timer"):
+                self.indicator.timer.stop()
+        except Exception:
+            pass
+
+        # 2. 停止画廊后台线程池与异步任务
+        try:
+            alb = getattr(self, "page_album", None)
+            if alb is not None:
+                alb._load_gen_id += 1
+                alb._thumb_pool.clear()
+                alb._upgrade_pool.clear()
+                for attr in ("_classify_worker", "_face_worker", "_burst_worker"):
+                    w = getattr(alb, attr, None)
+                    if w is not None and w.isRunning():
+                        w.cancel()
+                mv = getattr(alb, "map_view", None)
+                if mv is not None:
+                    if hasattr(mv, "_theme_timer"):
+                        mv._theme_timer.stop()
+                    for attr in ("_scan_worker", "_prewarm_worker"):
+                        w = getattr(mv, attr, None)
+                        if w is not None and w.isRunning():
+                            w.cancel()
+                    wv = getattr(mv, "web_view", None)
+                    if wv is not None:
+                        wv.stop()
+                        wv.setPage(None)
+                        wv.deleteLater()
+        except Exception:
+            pass
+
+        # 3. 停止暗房后台任务
+        try:
+            dr = getattr(self, "page_darkroom", None)
+            if dr is not None and hasattr(dr, "_cancel_darkroom_burst_worker"):
+                dr._cancel_darkroom_burst_worker()
+        except Exception:
+            pass
+
+        # 4. 释放魔法消除内嵌 Chromium WebEngine
+        try:
+            inp = getattr(self, "page_inpaint", None)
+            if inp is not None:
+                wv = getattr(inp, "web_view", None)
+                if wv is not None:
+                    wv.stop()
+                    wv.setPage(None)
+                    wv.deleteLater()
+        except Exception:
+            pass
+
+        # 5. 停止水印批量线程
+        try:
+            wm = getattr(self, "page_watermark", None)
+            if wm is not None and getattr(wm, "worker", None) and wm.worker.isRunning():
+                wm.worker.cancel()
+        except Exception:
+            pass
+
+        # 5.5 停止照片转换后台线程
+        try:
+            ps = getattr(self, "page_settings", None)
+            conv = getattr(ps, "converter_page", None) if ps is not None else None
+            if conv is not None and getattr(conv, "_worker", None) and conv._worker.isRunning():
+                conv._worker.cancel()
+                conv._worker.wait(500)
+        except Exception:
+            pass
+        
+        # 6. 关闭局域网快传与地图本地 HTTP 服务
+        try:
+            air = getattr(self, "page_airlink", None)
+            if air is not None and getattr(air, "server", None) is not None:
+                air._stop_server()
+        except Exception:
+            pass
+        try:
+            from map_view import MapGalleryWidget
+            MapGalleryWidget.shutdown_server()
+        except Exception:
+            pass
+
+        # 7. 清空全局线程池未开始任务
+        try:
+            QThreadPool.globalInstance().clear()
+        except Exception:
+            pass
+
+    def closeEvent(self, event):
+        self._shutdown_all_services()
+        super().closeEvent(event)

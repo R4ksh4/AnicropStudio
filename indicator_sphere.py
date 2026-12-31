@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-indicator_sphere.py - Anicrop Studio 状态指示球体
+indicator_sphere.py - Anicrop Studio 状态指示球体 (独立子进程原生嵌入渲染版)
 
-用法：
+用法不变：
     from indicator_sphere import IndicatorSphere
 
     self.indicator = IndicatorSphere(
@@ -12,19 +12,29 @@ indicator_sphere.py - Anicrop Studio 状态指示球体
     )
     left_layout.addWidget(self.indicator, alignment=Qt.AlignCenter)
 
-    # 忙时
     self.indicator.set_busy(True)
-    # 任务完成
     self.indicator.set_busy(False)
-    # 进度
     self.indicator.set_progress(0.42)
+    self.indicator.set_header(left="...", right="...")
 """
 
+import argparse
+import ctypes
+import json
 import math
+import os
 import random
-from PySide6.QtWidgets import QWidget
-from PySide6.QtCore import Qt, QTimer, QPointF
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+from PySide6.QtWidgets import QWidget, QApplication
+from PySide6.QtCore import Qt, QTimer, QPointF, QObject, Signal
 from PySide6.QtGui import QPainter, QColor, QFont, QPen, QRadialGradient
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 
 # ==================== 可配置项 ====================
@@ -60,9 +70,9 @@ DEFAULT_WORDS = [
 # =================================================
 
 
-class IndicatorSphere(QWidget):
+class _IndicatorSphereCanvas(QWidget):
     """
-    状态指示球体。
+    原汁原味状态指示球体画布（绘制逻辑与参数 100% 保持原样）。
     常态：缓慢呼吸、闪烁、自转、单词轻飞。
     忙时：set_busy(True) 加速 + 泛红。
     自动过载：30~90 秒随机触发一次，持续 15~40 秒（和外部 busy 取最大值）。
@@ -72,10 +82,15 @@ class IndicatorSphere(QWidget):
                  size: int = 226,
                  header_left: str = "R4ksh4_ChooseAgent.exe",
                  header_right: str = "v0.3",
-                 words: list = None):
+                 words: list = None,
+                 embedded_worker: bool = False):
         super().__init__(parent)
+        self._embedded_worker = embedded_worker
         self.setStyleSheet("background-color: #000000;")
-        self.setFixedSize(size, size)
+        if embedded_worker:
+            self.resize(size, size)
+        else:
+            self.setFixedSize(size, size)
 
         self.WORDS = words if words is not None else DEFAULT_WORDS
         self.header_left = header_left
@@ -171,6 +186,19 @@ class IndicatorSphere(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(16)
+
+    def nativeEvent(self, eventType, message):
+        if self._embedded_worker and os.name == "nt":
+            try:
+                if eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
+                    msg = wintypes.MSG.from_address(int(message))
+                    if msg.message == 0x0084:  # WM_NCHITTEST -> HTTRANSPARENT
+                        return True, -1
+                    if msg.message == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+                        return True, 3
+            except Exception:
+                pass
+        return super().nativeEvent(eventType, message)
 
     # ================= 外部接口 =================
     def set_busy(self, busy: bool):
@@ -583,7 +611,6 @@ class IndicatorSphere(QWidget):
         header_color = self._mix_color(0xd4, 0x62, 0x1e, 255)
         painter.fillRect(0, 0, w, self.header_h, header_color)
 
-        # 字体自适应：宽度小就缩小字号
         header_font_size = 9
         if w < 240:
             header_font_size = 8
@@ -594,12 +621,10 @@ class IndicatorSphere(QWidget):
         painter.setPen(QColor("#000000"))
         painter.drawText(6, self.header_h - 4, self.header_left)
 
-        # 右侧文字：如果左边名字太长，就不画
         if self.header_right:
             fm_header = painter.fontMetrics()
             left_w = fm_header.horizontalAdvance(self.header_left)
             right_w = fm_header.horizontalAdvance(self.header_right)
-            # 左右各留 6px + 中间留 8px
             if left_w + right_w + 20 < w:
                 painter.drawText(w - right_w - 6, self.header_h - 4, self.header_right)
 
@@ -617,14 +642,441 @@ class IndicatorSphere(QWidget):
                 painter.fillRect(2 + fill_w - 2, bar_y + 2, 2, self.bar_h - 4, head_color)
 
 
+class _RemoteTimerProxy:
+    """兼容 ui.py 的 self.indicator.timer.stop() 退出钩子，无需修改 ui.py"""
+
+    def __init__(self, owner):
+        self._owner = owner
+
+    def stop(self):
+        self._owner.shutdown()
+
+
+class IndicatorSphere(QWidget):
+    """
+    独立子进程渲染宿主控件（对外接口与原版 100% 一致）：
+    - Windows 下通过 Win32 SetParent 将独立子进程的球体窗口原生嵌进此 226x226 黑框。
+    - 主进程解码/人脸识别/加载卡死时，子进程依然保持 60fps 丝滑运转。
+    - 若在非 Windows 环境或子进程拉起异常，自动无缝回退本地 _IndicatorSphereCanvas。
+    """
+
+    def __init__(self, parent=None,
+                 size: int = 226,
+                 header_left: str = "R4ksh4_ChooseAgent.exe",
+                 header_right: str = "v0.3",
+                 words: list = None):
+        super().__init__(parent)
+        self._target_size = int(size)
+        self._header_left = header_left
+        self._header_right = header_right
+        self._custom_words = list(words) if words is not None else None
+        self._busy = False
+        self._progress = 0.0
+        self._proc = None
+        self._fallback = None
+        self._shutdown_done = False
+
+        self.setFixedSize(self._target_size, self._target_size)
+        self.setStyleSheet("background-color: #000000;")
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+        if os.name == "nt":
+            # 只让当前 226x226 占位框成为 native HWND，严禁污染父控件链
+            self.setAttribute(Qt.WA_DontCreateNativeAncestors, True)
+            self.setAttribute(Qt.WA_NativeWindow, True)
+
+        self.timer = _RemoteTimerProxy(self)
+
+    def paintEvent(self, event):
+        if self._fallback is None:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor("#000000"))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._shutdown_done:
+            return
+        if self._fallback is not None:
+            return
+        if os.name != "nt":
+            self._activate_fallback()
+            return
+        if self._proc is None or self._proc.poll() is not None:
+            self._start_worker()
+        else:
+            self._send_cmd({"cmd": "visible", "value": True})
+            self._send_cmd({"cmd": "resize"})
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._proc is not None and self._proc.poll() is None:
+            self._send_cmd({"cmd": "visible", "value": False})
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._fallback is not None:
+            self._fallback.setGeometry(self.rect())
+        elif self._proc is not None and self._proc.poll() is None:
+            self._send_cmd({"cmd": "resize"})
+
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
+
+    def _activate_fallback(self):
+        if self._fallback is not None:
+            return
+        fb = _IndicatorSphereCanvas(
+            self,
+            size=self._target_size,
+            header_left=self._header_left,
+            header_right=self._header_right,
+            words=self._custom_words,
+            embedded_worker=False,
+        )
+        fb.setGeometry(self.rect())
+        fb.set_busy(self._busy)
+        fb.set_progress(self._progress)
+        fb.show()
+        self._fallback = fb
+        self.timer = fb.timer
+
+    def _start_worker(self):
+        try:
+            parent_hwnd = int(self.winId())
+        except Exception:
+            self._activate_fallback()
+            return
+
+        args = [
+            "--indicator-worker",
+            "--parent-hwnd", str(parent_hwnd),
+            "--ppid", str(os.getpid()),
+            "--size", str(self._target_size),
+            "--header-left", str(self._header_left),
+            "--header-right", str(self._header_right),
+        ]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable] + args
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve())] + args
+
+        creation_flags = 0x08000000  # CREATE_NO_WINDOW
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+                close_fds=True,
+            )
+        except Exception:
+            self._proc = None
+            self._activate_fallback()
+            return
+
+        if self._custom_words is not None:
+            self._send_cmd({"cmd": "words", "value": self._custom_words})
+        if self._busy:
+            self._send_cmd({"cmd": "busy", "value": True})
+        if self._progress > 0.0:
+            self._send_cmd({"cmd": "progress", "value": self._progress})
+        self._send_cmd({"cmd": "visible", "value": self.isVisible()})
+
+    def _send_cmd(self, payload: dict):
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            return
+        try:
+            line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except Exception:
+            pass
+
+    def shutdown(self):
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        if self._fallback is not None:
+            try:
+                self._fallback.timer.stop()
+            except Exception:
+                pass
+            return
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(b'{"cmd":"quit"}\n')
+                proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    # ================= 外部接口（与原版完全一致） =================
+    def set_busy(self, busy: bool):
+        self._busy = bool(busy)
+        if self._fallback is not None:
+            self._fallback.set_busy(self._busy)
+        else:
+            self._send_cmd({"cmd": "busy", "value": self._busy})
+
+    def set_progress(self, value: float):
+        self._progress = max(0.0, min(1.0, float(value)))
+        if self._fallback is not None:
+            self._fallback.set_progress(self._progress)
+        else:
+            self._send_cmd({"cmd": "progress", "value": self._progress})
+
+    def set_header(self, left: str = None, right: str = None):
+        if left is not None:
+            self._header_left = left
+        if right is not None:
+            self._header_right = right
+        if self._fallback is not None:
+            self._fallback.set_header(left=left, right=right)
+        else:
+            self._send_cmd({"cmd": "header", "left": left, "right": right})
+
+
+class _WorkerCommandBridge(QObject):
+    sig_cmd = Signal(dict)
+
+
+def run_indicator_worker(argv: list[str] = None):
+    """独立子进程渲染入口：创建无边框球体窗口并通过 Win32 SetParent 嵌入宿主 HWND"""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--indicator-worker", action="store_true")
+    parser.add_argument("--parent-hwnd", type=int, default=0)
+    parser.add_argument("--ppid", type=int, default=0)
+    parser.add_argument("--size", type=int, default=226)
+    parser.add_argument("--header-left", type=str, default="R4ksh4_ChooseAgent.exe")
+    parser.add_argument("--header-right", type=str, default="v0.3")
+    args, _unknown = parser.parse_known_args((argv if argv is not None else sys.argv)[1:])
+
+    if os.name != "nt" or not args.parent_hwnd:
+        return
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.SetParent.restype = wintypes.HWND
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    parent_hwnd = wintypes.HWND(args.parent_hwnd)
+    if not user32.IsWindow(parent_hwnd):
+        return
+
+    SYNCHRONIZE = 0x00100000
+    parent_proc = kernel32.OpenProcess(SYNCHRONIZE, False, args.ppid) if args.ppid > 0 else None
+
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+
+    canvas = _IndicatorSphereCanvas(
+        None,
+        size=args.size,
+        header_left=args.header_left,
+        header_right=args.header_right,
+        embedded_worker=True,
+    )
+    canvas.setWindowFlags(Qt.FramelessWindowHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+    canvas.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+    canvas.setAttribute(Qt.WA_OpaquePaintEvent, True)
+    canvas.setAttribute(Qt.WA_ShowWithoutActivating, True)
+    canvas.show()
+
+    child_hwnd = wintypes.HWND(int(canvas.winId()))
+
+    GWL_STYLE = -16
+    GWL_EXSTYLE = -20
+    WS_POPUP = 0x80000000
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_CHILD = 0x40000000
+    WS_CLIPSIBLINGS = 0x04000000
+    WS_VISIBLE = 0x10000000
+    WS_EX_LAYERED = 0x00080000
+    WS_EX_NOACTIVATE = 0x08000000
+    WS_EX_TOOLWINDOW = 0x00000080
+
+    SWP_NOZORDER = 0x0004
+    SWP_NOACTIVATE = 0x0010
+    SWP_FRAMECHANGED = 0x0020
+    SWP_SHOWWINDOW = 0x0040
+    SW_HIDE = 0
+    SW_SHOWNA = 8
+
+    style = user32.GetWindowLongW(child_hwnd, GWL_STYLE)
+    style = (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME)) | WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE
+    user32.SetWindowLongW(child_hwnd, GWL_STYLE, style)
+
+    ex_style = user32.GetWindowLongW(child_hwnd, GWL_EXSTYLE)
+    ex_style = (ex_style & ~WS_EX_LAYERED) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    user32.SetWindowLongW(child_hwnd, GWL_EXSTYLE, ex_style)
+
+    user32.SetParent(child_hwnd, parent_hwnd)
+
+    def _fit_to_parent():
+        if not user32.IsWindow(parent_hwnd):
+            return
+        rc = wintypes.RECT()
+        if not user32.GetClientRect(parent_hwnd, ctypes.byref(rc)):
+            return
+        cw = max(1, rc.right - rc.left)
+        ch = max(1, rc.bottom - rc.top)
+        dpr = max(1.0, float(canvas.devicePixelRatioF()))
+        canvas.resize(max(1, int(round(cw / dpr))), max(1, int(round(ch / dpr))))
+        user32.SetWindowPos(
+            child_hwnd,
+            wintypes.HWND(0),
+            0, 0, cw, ch,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+
+    _fit_to_parent()
+    QTimer.singleShot(80, _fit_to_parent)
+
+    exiting = {"flag": False}
+
+    def _quit_worker():
+        if exiting["flag"]:
+            return
+        exiting["flag"] = True
+        try:
+            canvas.timer.stop()
+        except Exception:
+            pass
+        if parent_proc:
+            try:
+                kernel32.CloseHandle(parent_proc)
+            except Exception:
+                pass
+        app.quit()
+
+    bridge = _WorkerCommandBridge()
+
+    def _handle_cmd(data: dict):
+        cmd = data.get("cmd")
+        if cmd == "busy":
+            canvas.set_busy(bool(data.get("value", False)))
+        elif cmd == "progress":
+            try:
+                canvas.set_progress(float(data.get("value", 0.0)))
+            except (TypeError, ValueError):
+                pass
+        elif cmd == "header":
+            canvas.set_header(left=data.get("left"), right=data.get("right"))
+        elif cmd == "words":
+            words_val = data.get("value")
+            if isinstance(words_val, list) and words_val:
+                canvas.WORDS = [str(w) for w in words_val]
+        elif cmd == "resize":
+            _fit_to_parent()
+        elif cmd == "visible":
+            vis = bool(data.get("value", True))
+            if vis:
+                _fit_to_parent()
+                user32.ShowWindow(child_hwnd, SW_SHOWNA)
+                if not canvas.timer.isActive():
+                    canvas.timer.start(16)
+            else:
+                canvas.timer.stop()
+                user32.ShowWindow(child_hwnd, SW_HIDE)
+        elif cmd == "quit":
+            _quit_worker()
+
+    bridge.sig_cmd.connect(_handle_cmd)
+
+    def _stdin_reader():
+        try:
+            stdin_buf = sys.stdin.buffer
+            while True:
+                line = stdin_buf.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="ignore").strip()
+                if not text:
+                    continue
+                try:
+                    data = json.loads(text)
+                    if isinstance(data, dict):
+                        bridge.sig_cmd.emit(data)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        bridge.sig_cmd.emit({"cmd": "quit"})
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+
+    # 守护定时器：检测宿主 HWND 失效或父进程已死（强杀场景），0.5s 内自动退场
+    def _watchdog():
+        dead = not user32.IsWindow(parent_hwnd)
+        if not dead and parent_proc:
+            if kernel32.WaitForSingleObject(parent_proc, 0) == 0:
+                dead = True
+        if dead:
+            _quit_worker()
+
+    watchdog_timer = QTimer()
+    watchdog_timer.timeout.connect(_watchdog)
+    watchdog_timer.start(500)
+
+    exit_code = app.exec()
+    os._exit(exit_code)
+
+
 # ==================== 独立测试 ====================
 if __name__ == "__main__":
-    import sys
-    from PySide6.QtWidgets import QApplication, QVBoxLayout
+    if "--indicator-worker" in sys.argv:
+        run_indicator_worker(sys.argv)
+        sys.exit(0)
+
+    from PySide6.QtWidgets import QVBoxLayout
 
     app = QApplication(sys.argv)
     win = QWidget()
-    win.setWindowTitle("IndicatorSphere 独立测试")
+    win.setWindowTitle("IndicatorSphere 独立进程测试")
     win.resize(300, 300)
     win.setStyleSheet("background-color: #0b0b0e;")
     layout = QVBoxLayout(win)
@@ -638,4 +1090,6 @@ if __name__ == "__main__":
     layout.addWidget(indicator, alignment=Qt.AlignCenter)
 
     win.show()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    indicator.shutdown()
+    sys.exit(exit_code)

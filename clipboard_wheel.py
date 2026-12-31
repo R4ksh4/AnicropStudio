@@ -355,26 +355,91 @@ def _show_done_location_dialog(parent_widget: QWidget, title: str, message: str,
 
     dlg.exec()
 
-def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
-    """强制弹出战术动作台：支持导出 / 在其他软件(PS等)打开 / 指定软件压缩"""
-    from album import is_raw_file, load_photo_qimage, save_qimage_with_exif
+def _crop_qimage_norm(qimg, rect_tuple: tuple[float, float, float, float]):
+    if qimg.isNull():
+        return qimg
+    nx, ny, nw, nh = rect_tuple
+    w, h = qimg.width(), qimg.height()
+    if w <= 0 or h <= 0:
+        return qimg
+    cx = max(0, min(w - 1, int(round(nx * w))))
+    cy = max(0, min(h - 1, int(round(ny * h))))
+    cw = max(1, min(w - cx, int(round(nw * w))))
+    ch = max(1, min(h - cy, int(round(nh * h))))
+    return qimg.copy(cx, cy, cw, ch)
+
+
+def _export_cropped_image(fp: str, rect_tuple: tuple[float, float, float, float], dst_path: Path) -> bool:
+    from album import is_raw_file, load_photo_qimage, save_qimage_with_zipped, _find_companion_jpg
+    from raw_fusion import is_rawpy_available, is_low_res_raw_preview, is_raw_decode_enabled, fuse_raw_with_sooc_color
+
+    src = Path(fp)
+    if is_raw_file(fp):
+        companion = _find_companion_jpg(src)
+        if companion and companion.exists():
+            img = load_photo_qimage(str(companion))
+            meta_src = str(companion)
+        else:
+            img = load_photo_qimage(fp)
+            if not img.isNull() and is_rawpy_available() and (is_low_res_raw_preview(img) or is_raw_decode_enabled()):
+                fused = fuse_raw_with_sooc_color(fp, img, half_size=False)
+                if not fused.isNull():
+                    img = fused
+            meta_src = fp
+    else:
+        img = load_photo_qimage(fp)
+        meta_src = fp
+
+    if img.isNull():
+        return False
+    cropped = _crop_qimage_norm(img, rect_tuple)
+    if cropped.isNull():
+        return False
+    if dst_path.suffix.lower() == ".png":
+        return cropped.save(str(dst_path), "PNG")
+    return save_qimage_with_zipped(cropped, str(dst_path), meta_src)
+
+
+def direct_export_files(parent_widget: QWidget, file_paths: list[str], crop_map: dict | None = None) -> dict:
+    """强制弹出战术动作台：支持导出 / 在其他软件(PS等)打开 / 指定软件压缩（支持保留预裁剪导出）"""
+    from album import deliver_jpg_file, is_raw_file, load_photo_qimage, save_qimage_with_zipped
     from raw_fusion import is_rawpy_available, is_low_res_raw_preview, is_raw_decode_enabled, fuse_raw_with_sooc_color
 
     valid = [p for p in file_paths if p and os.path.exists(p)]
     if not valid:
         return {"ok": False, "msg": "没有可处理的有效文件"}
 
+    crop_map = crop_map or {}
     raw_files = [p for p in valid if is_raw_file(p)]
     dlg = ExportActionDialog(parent_widget, valid, raw_files)
     if dlg.exec() != QDialog.Accepted or not dlg.chosen_action:
         return {"ok": False, "canceled": True, "msg": "已取消"}
 
+    def _prepare_cropped_temp_list() -> tuple[list[str], str]:
+        if not crop_map:
+            return valid, ""
+        tmp_dir = tempfile.mkdtemp(prefix="anicrop_crop_")
+        out_list = []
+        for fp in valid:
+            if fp in crop_map:
+                s = Path(fp)
+                ext_out = ".png" if s.suffix.lower() == ".png" else ".jpg"
+                dst_tmp = Path(tmp_dir) / f"{s.stem}_crop{ext_out}"
+                if _export_cropped_image(fp, crop_map[fp], dst_tmp):
+                    out_list.append(str(dst_tmp))
+                else:
+                    out_list.append(fp)
+            else:
+                out_list.append(fp)
+        return out_list, tmp_dir
+
     # 分支 1: 在外部软件 (PS / 像素蛋糕 / LR) 打开
     if dlg.chosen_action == "open_app":
         try:
-            subprocess.Popen([dlg.target_app_path, *valid])
+            open_targets, _tmp_dir = _prepare_cropped_temp_list()
+            subprocess.Popen([dlg.target_app_path, *open_targets])
             app_name = Path(dlg.target_app_path).stem
-            return {"ok": True, "msg": f"已调用 {app_name} 打开 {len(valid)} 个文件"}
+            return {"ok": True, "msg": f"已调用 {app_name} 打开 {len(open_targets)} 个文件"}
         except Exception as e:
             return {"ok": False, "msg": f"启动外部软件失败: {e}"}
 
@@ -392,6 +457,7 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
 
         arch_exe = dlg.target_archiver_path
         exe_low = Path(arch_exe).name.lower()
+        comp_targets, tmp_crop_dir = _prepare_cropped_temp_list()
         list_fd, list_path = tempfile.mkstemp(prefix="anicrop_zip_", suffix=".txt")
         try:
             if "winrar" in exe_low or exe_low == "rar.exe":
@@ -405,10 +471,10 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
                 cmd = [arch_exe, "c", out_arc, f"@{list_path}"]
             else:
                 list_enc = "utf-8-sig"
-                cmd = [arch_exe, "a", out_arc, *valid]
+                cmd = [arch_exe, "a", out_arc, *comp_targets]
 
             with os.fdopen(list_fd, "w", encoding=list_enc) as lf:
-                for fp in valid:
+                for fp in comp_targets:
                     lf.write(fp + "\n")
 
             QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -421,11 +487,11 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
                 _show_done_location_dialog(
                     parent_widget,
                     "🗜️ 压缩完成",
-                    f"✅ 已打包压缩 {len(valid)} 个文件！\n\n压缩包位置：\n{out_arc}",
+                    f"✅ 已打包压缩 {len(comp_targets)} 个文件！\n\n压缩包位置：\n{out_arc}",
                     out_arc,
                     is_file=True,
                 )
-                return {"ok": True, "msg": f"已打包压缩 {len(valid)} 个文件 ➔ {Path(out_arc).name}"}
+                return {"ok": True, "msg": f"已打包压缩 {len(comp_targets)} 个文件 ➔ {Path(out_arc).name}"}
             return {"ok": False, "msg": "压缩软件未生成目标压缩包"}
         except Exception as e:
             return {"ok": False, "msg": f"压缩异常: {e}"}
@@ -433,6 +499,8 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
             try:
                 if os.path.exists(list_path):
                     os.remove(list_path)
+                if tmp_crop_dir and os.path.isdir(tmp_crop_dir):
+                    shutil.rmtree(tmp_crop_dir, ignore_errors=True)
             except Exception:
                 pass
 
@@ -461,31 +529,43 @@ def direct_export_files(parent_widget: QWidget, file_paths: list[str]) -> dict:
         for fp in valid:
             src = Path(fp)
             is_r = is_raw_file(fp)
+            has_crop = fp in crop_map
 
             if is_r:
                 if export_mode in ("raw", "all"):
                     shutil.copy2(src, _safe_dst(dst_root / src.name))
                     exported_cnt += 1
                 if export_mode in ("jpg", "all"):
-                    from album import _find_companion_jpg
-                    companion = _find_companion_jpg(src)
-                    if companion and companion.exists():
-                        shutil.copy2(companion, _safe_dst(dst_root / f"{src.stem}.jpg"))
-                        exported_cnt += 1
+                    if has_crop:
+                        jpg_dst = _safe_dst(dst_root / f"{src.stem}_crop.jpg")
+                        if _export_cropped_image(fp, crop_map[fp], jpg_dst):
+                            exported_cnt += 1
                     else:
-                        img = load_photo_qimage(fp)
-                        if not img.isNull():
-                            if is_rawpy_available() and (is_low_res_raw_preview(img) or is_raw_decode_enabled()):
-                                fused = fuse_raw_with_sooc_color(fp, img, half_size=False)
-                                if not fused.isNull():
-                                    img = fused
-                            jpg_dst = _safe_dst(dst_root / f"{src.stem}.jpg")
-                            if save_qimage_with_exif(img, str(jpg_dst), fp, quality=95):
+                        from album import _find_companion_jpg
+                        companion = _find_companion_jpg(src)
+                        if companion and companion.exists():
+                            if deliver_jpg_file(companion, _safe_dst(dst_root / f"{src.stem}.jpg"), meta_src=str(companion)):
                                 exported_cnt += 1
+                        else:
+                            img = load_photo_qimage(fp)
+                            if not img.isNull():
+                                if is_rawpy_available() and (is_low_res_raw_preview(img) or is_raw_decode_enabled()):
+                                    fused = fuse_raw_with_sooc_color(fp, img, half_size=False)
+                                    if not fused.isNull():
+                                        img = fused
+                                jpg_dst = _safe_dst(dst_root / f"{src.stem}.jpg")
+                                if save_qimage_with_zipped(img, str(jpg_dst), fp):
+                                    exported_cnt += 1
             else:
                 if export_mode in ("jpg", "all"):
-                    shutil.copy2(src, _safe_dst(dst_root / src.name))
-                    exported_cnt += 1
+                    if has_crop:
+                        out_ext = ".png" if src.suffix.lower() == ".png" else ".jpg"
+                        crop_dst = _safe_dst(dst_root / f"{src.stem}_crop{out_ext}")
+                        if _export_cropped_image(fp, crop_map[fp], crop_dst):
+                            exported_cnt += 1
+                    else:
+                        if deliver_jpg_file(src, _safe_dst(dst_root / src.name), meta_src=fp):
+                            exported_cnt += 1
             QApplication.processEvents()
     finally:
         QApplication.restoreOverrideCursor()
@@ -1043,11 +1123,16 @@ class TacticalClipboardController(QObject):
                 self.show_toast("直接导出快捷键仅在画廊和暗房生效", "info")
                 return
 
+            active_viewer = None
             if cur_tab == 0:
+                album = self.win.page_album
+                if album.page_stack.currentIndex() == 2:
+                    active_viewer = album.photo_viewer
                 files = self._get_target_files_for_clipboard()
             else:
                 dr = self.win.page_darkroom
                 if dr.stack.currentIndex() == 1:
+                    active_viewer = dr.photo_viewer
                     p = dr.photo_viewer.get_active_path()
                     files = [p] if p else []
                 else:
@@ -1062,7 +1147,32 @@ class TacticalClipboardController(QObject):
                 self.show_toast("请先选中或聚焦要导出的照片", "warn")
                 return
 
-            res = direct_export_files(self.win, files)
+            crop_map = None
+            if active_viewer is not None and hasattr(active_viewer, "get_active_crop_info"):
+                c_info = active_viewer.get_active_crop_info()
+                if c_info is not None:
+                    c_path, c_rect = c_info
+                    if c_path in files:
+                        ratio_lbl = active_viewer.get_active_crop_label() if hasattr(active_viewer, "get_active_crop_label") else ""
+                        box = QMessageBox(self.win)
+                        box.setWindowTitle("✂️ 检测到预裁剪状态")
+                        box.setIcon(QMessageBox.Question)
+                        box.setText(
+                            f"检测到当前照片处于预裁剪状态（比例: {ratio_lbl or '自定义'}）。\n\n"
+                            f"导出时是否保留裁切区域？"
+                        )
+                        btn_crop = box.addButton("✂️ 保留裁切导出", QMessageBox.YesRole)
+                        btn_orig = box.addButton("📷 导出完整原图", QMessageBox.NoRole)
+                        btn_cancel = box.addButton("取消", QMessageBox.RejectRole)
+                        box.setDefaultButton(btn_crop)
+                        box.exec()
+                        clicked = box.clickedButton()
+                        if clicked is btn_cancel:
+                            return
+                        if clicked is btn_crop:
+                            crop_map = {c_path: (c_rect.x(), c_rect.y(), c_rect.width(), c_rect.height())}
+
+            res = direct_export_files(self.win, files, crop_map=crop_map)
             if res.get("canceled"):
                 return
             if res.get("ok"):

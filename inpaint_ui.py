@@ -100,27 +100,81 @@ def imwrite_unicode(path: str, img: np.ndarray, quality: int = 95, orig_file_pat
                 bgr = cv2.merge([b, g, r]).astype(np.float32)
                 white = np.full_like(bgr, 255.0)
                 img = (bgr * alpha[:, :, np.newaxis] + white * (1.0 - alpha[:, :, np.newaxis])).astype(np.uint8)
-            params = [int(cv2.IMWRITE_JPEG_QUALITY), quality]
-        elif ext == '.png':
-            params = [int(cv2.IMWRITE_PNG_COMPRESSION), 3]
+
+            st_jpg = QSettings("AnicropGeeks", "AnicropStudio")
+            try:
+                start_q = max(60, min(100, int(st_jpg.value("export_jpg_quality", quality))))
+            except (TypeError, ValueError):
+                start_q = quality
+            limit_30m = st_jpg.value("export_jpg_limit_30m", True, type=bool)
+            force_reencode = st_jpg.value("export_jpg_force_reencode", False, type=bool)
+            meta_segs = _extract_metadata_segments(orig_file_path) if orig_file_path else []
+            meta_payload = b''.join(meta_segs) if meta_segs else b''
+
+            def _inject_meta(raw_jpg: bytes) -> bytes:
+                if meta_payload and len(raw_jpg) >= 2 and raw_jpg[:2] == b'\xff\xd8':
+                    ins_pos = 2
+                    if len(raw_jpg) > 4 and raw_jpg[2:4] == b'\xff\xe0':
+                        app0_len = int.from_bytes(raw_jpg[4:6], 'big')
+                        ins_pos = 2 + 2 + app0_len
+                    return raw_jpg[:ins_pos] + meta_payload + raw_jpg[ins_pos:]
+                return raw_jpg
+
+            # 1. 原文件保留满血 quality 写入 path
+            res, buf = cv2.imencode(ext, img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+            if not res:
+                return False
+            data_bytes = _inject_meta(buf.tobytes())
+
+            # 2. 若超 30MB 或开启强制重编码，单独输出压缩版到同级 zipped/*_zipped.jpg
+            max_bytes = 30 * 1024 * 1024
+            if (limit_30m and len(data_bytes) > max_bytes) or force_reencode:
+                ok_z, buf_z = cv2.imencode(ext, img, [int(cv2.IMWRITE_JPEG_QUALITY), start_q])
+                zipped_bytes = buf_z.tobytes() if ok_z else buf.tobytes()
+                if limit_30m:
+                    payload_limit = max(65536, max_bytes - len(meta_payload))
+                    if len(zipped_bytes) > payload_limit:
+                        lo, hi = 35, start_q - 1
+                        best_bytes = b""
+                        while lo <= hi:
+                            mid = (lo + hi) // 2
+                            ok_m, buf_m = cv2.imencode(ext, img, [int(cv2.IMWRITE_JPEG_QUALITY), mid])
+                            if not ok_m:
+                                break
+                            cand = buf_m.tobytes()
+                            if len(cand) <= payload_limit:
+                                best_bytes = cand
+                                lo = mid + 1
+                            else:
+                                hi = mid - 1
+                        if best_bytes:
+                            zipped_bytes = best_bytes
+                        else:
+                            for low_q in (25, 15):
+                                ok_l, buf_l = cv2.imencode(ext, img, [int(cv2.IMWRITE_JPEG_QUALITY), low_q])
+                                if ok_l and len(buf_l.tobytes()) <= payload_limit:
+                                    zipped_bytes = buf_l.tobytes()
+                                    break
+                            else:
+                                ih, iw = img.shape[:2]
+                                for sc in (0.9, 0.8, 0.7, 0.6, 0.5):
+                                    resized = cv2.resize(img, (max(1, int(iw * sc)), max(1, int(ih * sc))), interpolation=cv2.INTER_AREA)
+                                    ok_s, buf_s = cv2.imencode(ext, resized, [int(cv2.IMWRITE_JPEG_QUALITY), min(start_q, 85)])
+                                    if ok_s and len(buf_s.tobytes()) <= payload_limit:
+                                        zipped_bytes = buf_s.tobytes()
+                                        break
+                p_out = Path(path)
+                zipped_dir = p_out.parent / "zipped"
+                zipped_dir.mkdir(parents=True, exist_ok=True)
+                zipped_dst = zipped_dir / f"{p_out.stem}_zipped.jpg"
+                with open(zipped_dst, 'wb') as fz:
+                    fz.write(_inject_meta(zipped_bytes))
         else:
-            params = []
-        res, buf = cv2.imencode(ext, img, params)
-        if not res:
-            return False
-
-        data_bytes = buf.tobytes()
-
-        # 对导出的 JPEG 注入底图完整的 EXIF/XMP/相机/镜头/ICC 广色域元数据
-        if ext in ('.jpg', '.jpeg') and orig_file_path:
-            meta_segs = _extract_metadata_segments(orig_file_path)
-            if meta_segs and len(data_bytes) >= 2 and data_bytes[:2] == b'\xff\xd8':
-                insert_pos = 2
-                if len(data_bytes) > 4 and data_bytes[2:4] == b'\xff\xe0':
-                    app0_len = int.from_bytes(data_bytes[4:6], 'big')
-                    insert_pos = 2 + 2 + app0_len
-                meta_payload = b''.join(meta_segs)
-                data_bytes = data_bytes[:insert_pos] + meta_payload + data_bytes[insert_pos:]
+            params = [int(cv2.IMWRITE_PNG_COMPRESSION), 3] if ext == '.png' else []
+            res, buf = cv2.imencode(ext, img, params)
+            if not res:
+                return False
+            data_bytes = buf.tobytes()
 
         with open(path, 'wb') as f:
             f.write(data_bytes)

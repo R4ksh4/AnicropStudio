@@ -27,6 +27,7 @@ from PySide6.QtGui import (
     QPainter, QColor, QFont, QPen, QBrush, QPixmap, QImage,
     QDragEnterEvent, QDropEvent, QTransform, QPainterPath, QLinearGradient
 )
+from lens_badge import badge_color, detect_lens_badge
 
 
 # ==============================================================================
@@ -463,6 +464,47 @@ class WatermarkEngine:
         return drawn_width
 
     @staticmethod
+    def measure_text_with_lens_badge(painter: QPainter, text: str, lens_str: str, scale_k: float = 1.0) -> float:
+        return float(painter.fontMetrics().horizontalAdvance(text))
+
+    @staticmethod
+    def draw_text_with_lens_badge(
+        painter: QPainter,
+        x: float,
+        base_y: float,
+        text: str,
+        lens_str: str,
+        base_col: QColor,
+        is_light_bg: bool,
+        scale_k: float = 1.0,
+        shadow_only: bool = False,
+    ):
+        """纯改颜色分段绘制关键字，其余字体/大小/字重/间距全部原样不动"""
+        badge = detect_lens_badge(lens_str)
+        if shadow_only or not badge or badge.get("span") is None or not lens_str or lens_str not in text:
+            painter.setPen(base_col)
+            painter.drawText(QPointF(x, base_y), text)
+            return
+
+        idx_in_text = text.find(lens_str)
+        a, b = badge["span"]
+        accent_col = QColor(badge_color(badge, is_light_bg=is_light_bg))
+        fm = painter.fontMetrics()
+
+        segments = [
+            (text[:idx_in_text + a], base_col),
+            (lens_str[a:b], accent_col),
+            (text[idx_in_text + b:], base_col),
+        ]
+        cur_x = float(x)
+        for seg, col in segments:
+            if not seg:
+                continue
+            painter.setPen(col)
+            painter.drawText(QPointF(cur_x, base_y), seg)
+            cur_x += float(fm.horizontalAdvance(seg))
+
+    @staticmethod
     def draw_drop_shadow(painter: QPainter, rect: QRectF, radius: float, shadow_blur: int = 35):
         if shadow_blur <= 0:
             return
@@ -879,11 +921,25 @@ class WatermarkEngine:
                         p_oy = int(cfg.get("params_offset_y", 0) * scale_k)
                         p_x = (canvas_w - p_tw) / 2.0 + p_ox
                         p_base_y = row2_cy + (fm_p.ascent() - fm_p.descent()) / 2.0 + p_oy
-                        if bg_type == "blur":
-                            painter.setPen(QColor(0, 0, 0, 180))
-                            painter.drawText(QPointF(p_x + shadow_off, p_base_y + shadow_off), p_txt)
-                        painter.setPen(sub_col)
-                        painter.drawText(QPointF(p_x, p_base_y), p_txt)
+                        is_light_bg_fc = (bg_type == "solid" and QColor(bg_hex).lightness() >= 128)
+                        if "{lens}" in p_tpl:
+                            p_tw_adj = cls.measure_text_with_lens_badge(painter, p_txt, lens_str, scale_k)
+                            p_x = (canvas_w - p_tw_adj) / 2.0 + p_ox
+                            if bg_type == "blur":
+                                cls.draw_text_with_lens_badge(
+                                    painter, p_x + shadow_off, p_base_y + shadow_off, p_txt, lens_str,
+                                    QColor(0, 0, 0, 180), is_light_bg=False, scale_k=scale_k, shadow_only=True,
+                                )
+                            cls.draw_text_with_lens_badge(
+                                painter, p_x, p_base_y, p_txt, lens_str, sub_col,
+                                is_light_bg=is_light_bg_fc, scale_k=scale_k,
+                            )
+                        else:
+                            if bg_type == "blur":
+                                painter.setPen(QColor(0, 0, 0, 180))
+                                painter.drawText(QPointF(p_x + shadow_off, p_base_y + shadow_off), p_txt)
+                            painter.setPen(sub_col)
+                            painter.drawText(QPointF(p_x, p_base_y), p_txt)
 
             # ==========================================================
             # 分支 B-2: 视频 16:9 居中画框（水印直接悬浮在照片底部内侧）
@@ -1056,14 +1112,26 @@ class WatermarkEngine:
                         if align == "left" and cfg.get("logo_show", True) and cfg.get("logo_align", "left") == "left":
                             left_start_margin += max(logo_rendered_w, int(margin_x * 0.5)) + 12
 
+                        is_light_bg_now = (bg_type == "solid" and QColor(bg_hex).lightness() >= 128)
+                        has_lens_token = (layer_key == "lens") or ("{lens}" in raw_tpl)
+                        eff_tw = (
+                            cls.measure_text_with_lens_badge(painter, text, lens_str, scale_k)
+                            if has_lens_token else float(tw)
+                        )
                         if align == "center":
-                            draw_x = bar_x + (bar_w - tw) / 2.0 + off_x
+                            draw_x = bar_x + (bar_w - eff_tw) / 2.0 + off_x
                         elif align == "right":
-                            draw_x = bar_x + bar_w - margin_x - tw + off_x
+                            draw_x = bar_x + bar_w - margin_x - eff_tw + off_x
                         else:
                             draw_x = bar_x + left_start_margin + off_x
 
-                        painter.drawText(QPointF(draw_x, base_y), text)
+                        if has_lens_token:
+                            cls.draw_text_with_lens_badge(
+                                painter, draw_x, base_y, text, lens_str, col,
+                                is_light_bg=is_light_bg_now, scale_k=scale_k,
+                            )
+                        else:
+                            painter.drawText(QPointF(draw_x, base_y), text)
 
                     _render_text_layer("camera", "{camera}", 0.44)
                     _render_text_layer("lens", "{lens}", 0.78)
@@ -1119,9 +1187,12 @@ class BatchWatermarkWorker(QThread):
                     continue
                 ex = parse_photo_exif(str(f))
                 rendered = WatermarkEngine.render(img, ex, self.cfg)
+                from album import save_qimage_with_exif
                 out_path = self.out_dir / (f.stem + "_framed.jpg")
-                rendered.save(str(out_path), "JPG", 95)
-                success += 1
+                if save_qimage_with_exif(rendered, str(out_path), str(f)):
+                    success += 1
+                else:
+                    failed += 1
             except Exception:
                 failed += 1
 
@@ -2303,8 +2374,11 @@ class WatermarkPageWidget(QWidget):
         if out:
             cfg = self.export_config()
             full_res = WatermarkEngine.render(self.source_image, self.cached_exif, cfg)
-            fmt = "PNG" if out.lower().endswith(".png") else "JPG"
-            full_res.save(out, fmt, 95)
+            if out.lower().endswith(".png"):
+                full_res.save(out, "PNG", 95)
+            else:
+                from album import save_qimage_with_exif
+                save_qimage_with_exif(full_res, out, self.current_photo_path)
             QMessageBox.information(self, "保存完成", f"高清满血成片已保存至：\n{out}")
 
     def _open_batch_dialog(self):

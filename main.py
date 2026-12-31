@@ -15,13 +15,14 @@ for p in sys.path:
                     pass
 
 from PySide6.QtWidgets import QApplication
-from PySide6.QtCore import QSettings
+import signal
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 SINGLE_INSTANCE_KEY = "AnicropStudio_SingleInstance_Pipe_v1"
 
 # 唯一全局版本号入口：以后发版只改这一行
-APP_VERSION = "Beta 7.0.0"
+APP_VERSION = "Beta 8.0.0"
 
 
 def handle_exception(exc_type, exc_value, exc_traceback):
@@ -34,6 +35,11 @@ def handle_exception(exc_type, exc_value, exc_traceback):
 
 
 def main():
+    if "--indicator-worker" in sys.argv:
+        from indicator_sphere import run_indicator_worker
+        run_indicator_worker(sys.argv)
+        return
+
     sys.excepthook = handle_exception
 
     # 1. 物理锁死 Windows 独立任务栏图标 (消灭 Python 蟒蛇图标，未打包也独立显示)
@@ -144,7 +150,23 @@ def main():
         settings.setValue("has_seen_splash", True)
         window.start_boot_splash()
 
-    sys.exit(app.exec())
+    # 让终端 Ctrl+C 在 Qt 事件循环里也能立刻生效
+    signal.signal(signal.SIGINT, lambda *_: window.close())
+    sigint_timer = QTimer(app)
+    sigint_timer.start(250)
+    sigint_timer.timeout.connect(lambda: None)
+
+    exit_code = app.exec()
+
+    try:
+        ipc_server.close()
+    except Exception:
+        pass
+    try:
+        window._shutdown_all_services()
+    except Exception:
+        pass
+    os._exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -27,20 +27,22 @@ import hashlib
 import json
 import re
 from collections import OrderedDict
+import threading
 import time
 import shutil
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QFileDialog, QListView, QAbstractItemView, QStyledItemDelegate, 
-    QStyle, QFrame, QStackedWidget, QProgressBar, QSlider, 
+    QFileDialog, QListView, QAbstractItemView, QAbstractScrollArea, QStyledItemDelegate, 
+    QStyle, QStyleOptionViewItem, QFrame, QStackedWidget, QProgressBar, QSlider, 
     QLineEdit, QMenu, QCheckBox, QMessageBox, QDialog, QApplication, QComboBox,
-    QGridLayout
+    QGridLayout, QScrollArea, QColorDialog, QInputDialog
 )
 from PySide6.QtCore import (
     Qt, QSize, QRect, QRectF, QSizeF, QPoint, QPointF, QThreadPool, QRunnable, 
-    QAbstractListModel, QModelIndex, Signal, Slot, QObject, QThread, QSettings, QEvent, QTimer
+    QAbstractListModel, QItemSelectionModel, QModelIndex, Signal, Slot, QObject, QThread, QSettings, QEvent, QTimer,
+    QVariantAnimation, QEasingCurve, QAbstractAnimation
 )
 from focus_inspector import FocusInspector
 from rating_writer import write_photo_rating, _minimal_packet
@@ -667,30 +669,106 @@ def raw_embedded_orientation(file_path: str, embedded: bytes = None, light: bool
     except Exception:
         return 1
 
-def _find_companion_jpg(src_path: Path) -> Path | None:
-    """寻找与 RAW 同名/同编号的现成原厂直出 JPG"""
-    # 1. 同级同名
-    for ext in ('.jpg', '.JPG', '.jpeg', '.JPEG'):
-        cand = src_path.with_suffix(ext)
-        if cand.exists() and cand.is_file():
-            return cand
+_DIR_COMPANION_LOCK = threading.Lock()
+_DIR_COMPANION_CACHE: OrderedDict = OrderedDict()
+_DIR_COMPANION_MAX = 16
 
-    # 2. 抹平相机前缀 (IMG_/_MG_/DSC)
-    stem_lower = src_path.stem.lower()
-    norm_num = stem_lower
+
+def _normalize_pair_stem(stem: str) -> str:
+    lower = stem.lower()
     for pfx in ("img_", "_mg_", "dsc0", "_dsc"):
-        if stem_lower.startswith(pfx):
-            norm_num = stem_lower[len(pfx):]
-            break
+        if lower.startswith(pfx):
+            return lower[len(pfx):]
+    return lower
 
-    parent_dir = src_path.parent
-    if parent_dir.exists():
-        for f in parent_dir.iterdir():
-            if f.is_file() and f.suffix.lower() in ('.jpg', '.jpeg'):
-                f_low = f.stem.lower()
-                if f_low.endswith(norm_num):
-                    return f
-    return None
+
+def _invalidate_dir_companion_cache(folder: Path):
+    norm_dir = os.path.normcase(os.path.abspath(str(folder)))
+    with _DIR_COMPANION_LOCK:
+        _DIR_COMPANION_CACHE.pop(norm_dir, None)
+
+
+def _get_dir_companion_index(parent_dir: Path) -> dict:
+    norm_dir = os.path.normcase(os.path.abspath(str(parent_dir)))
+    try:
+        dir_mtime = os.path.getmtime(parent_dir)
+    except OSError:
+        return {"jpg_stem": {}, "jpg_norm": {}, "raw_stem": {}, "raw_norm": {}}
+
+    with _DIR_COMPANION_LOCK:
+        cached = _DIR_COMPANION_CACHE.get(norm_dir)
+        if cached is not None and cached["mtime"] == dir_mtime:
+            _DIR_COMPANION_CACHE.move_to_end(norm_dir)
+            return cached
+
+    jpg_stem = {}
+    jpg_norm = {}
+    raw_stem = {}
+    raw_norm = {}
+    try:
+        with os.scandir(parent_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                name = entry.name
+                stem, ext = os.path.splitext(name)
+                ext_low = ext.lower()
+                if ext_low not in (".jpg", ".jpeg") and ext_low not in RAW_IMAGE_EXTS:
+                    continue
+                p_obj = Path(entry.path)
+                s_low = stem.lower()
+                s_norm = _normalize_pair_stem(stem)
+                if ext_low in (".jpg", ".jpeg"):
+                    jpg_stem.setdefault(s_low, p_obj)
+                    jpg_norm.setdefault(s_norm, p_obj)
+                else:
+                    raw_stem.setdefault(s_low, []).append(p_obj)
+                    raw_norm.setdefault(s_norm, []).append(p_obj)
+    except OSError:
+        pass
+
+    idx = {
+        "mtime": dir_mtime,
+        "jpg_stem": jpg_stem,
+        "jpg_norm": jpg_norm,
+        "raw_stem": raw_stem,
+        "raw_norm": raw_norm,
+    }
+    with _DIR_COMPANION_LOCK:
+        _DIR_COMPANION_CACHE[norm_dir] = idx
+        _DIR_COMPANION_CACHE.move_to_end(norm_dir)
+        while len(_DIR_COMPANION_CACHE) > _DIR_COMPANION_MAX:
+            _DIR_COMPANION_CACHE.popitem(last=False)
+    return idx
+
+
+def _find_companion_jpg(src_path: Path) -> Path | None:
+    """O(1) 缓存查询：寻找与 RAW 同名/同编号的原厂直出 JPG"""
+    idx = _get_dir_companion_index(src_path.parent)
+    s_low = src_path.stem.lower()
+    hit = idx["jpg_stem"].get(s_low)
+    if hit is not None:
+        return hit
+    s_norm = _normalize_pair_stem(src_path.stem)
+    return idx["jpg_norm"].get(s_norm)
+
+
+def _find_companion_raws(src_path: Path) -> list[Path]:
+    """O(1) 缓存查询：寻找与 JPG 同名/同编号的 RAW 文件"""
+    idx = _get_dir_companion_index(src_path.parent)
+    s_low = src_path.stem.lower()
+    s_norm = _normalize_pair_stem(src_path.stem)
+    seen = set()
+    out = []
+    for cand in idx["raw_stem"].get(s_low, []) + idx["raw_norm"].get(s_norm, []):
+        k = os.path.normcase(str(cand))
+        if k not in seen:
+            seen.add(k)
+            out.append(cand)
+    return out
 
 
 def _build_exif_app1_from_info(exif_dict: dict) -> bytes:
@@ -962,27 +1040,146 @@ def _extract_jpeg_meta_segments(src_path: str) -> list[bytes]:
     return segments
 
 
-def save_qimage_with_exif(qimg: QImage, dst_path: str, src_path: str, quality: int = 95) -> bool:
-    """将 QImage 写入 JPG 并注入完整的 EXIF/XMP/镜头元数据"""
+JPG_MAX_PLATFORM_BYTES = 30 * 1024 * 1024  # 30 MB
+
+
+def get_export_size_warn_prefs() -> tuple[bool, float]:
+    """返回 (导出超限提醒开关[默认关], 自定义最大图片大小 MB[默认 30.0])"""
+    st = QSettings("AnicropGeeks", "AnicropStudio")
+    warn_enabled = st.value("export_size_warn_enabled", False, type=bool)
+    try:
+        max_mb = max(0.2, min(500.0, float(st.value("export_jpg_max_mb", 30.0))))
+    except (TypeError, ValueError):
+        max_mb = 30.0
+    return warn_enabled, max_mb
+
+
+def get_jpg_export_prefs() -> tuple[int, bool, bool]:
+    """兼容旧调用签名：(导出质量, 自动压缩开关[已改为仅提醒故返回 False], 强制重编码[False])"""
+    st = QSettings("AnicropGeeks", "AnicropStudio")
+    try:
+        q = max(60, min(100, int(st.value("export_jpg_quality", 95))))
+    except (TypeError, ValueError):
+        q = 95
+    return q, False, False
+
+
+def _encode_qimage_jpg_under_limit(
+    qimg: QImage,
+    start_quality: int,
+    max_bytes: int | None,
+    meta_bytes_len: int = 0,
+) -> bytes:
     from PySide6.QtCore import QBuffer, QIODevice
-    buf = QBuffer()
-    buf.open(QIODevice.WriteOnly)
-    if not qimg.save(buf, "JPG", quality):
+
+    def _try_encode(im: QImage, q: int) -> bytes:
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        if not im.save(buf, "JPG", q):
+            return b""
+        return bytes(buf.data())
+
+    q_top = max(10, min(100, int(start_quality)))
+    jpg_bytes = _try_encode(qimg, q_top)
+    if not jpg_bytes or max_bytes is None:
+        return jpg_bytes
+
+    payload_limit = max(65536, max_bytes - meta_bytes_len)
+    if len(jpg_bytes) <= payload_limit:
+        return jpg_bytes
+
+    # 二分寻找满足 <= 30MB 的最高画质
+    lo, hi = 35, q_top - 1
+    best_bytes = b""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = _try_encode(qimg, mid)
+        if not cand:
+            break
+        if len(cand) <= payload_limit:
+            best_bytes = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+
+    if best_bytes:
+        return best_bytes
+
+    for low_q in (25, 15):
+        cand = _try_encode(qimg, low_q)
+        if cand and len(cand) <= payload_limit:
+            return cand
+
+    # 极端高像素兜底微缩，死守 <= 30MB 红线
+    for scale in (0.9, 0.8, 0.7, 0.6, 0.5):
+        sw = max(1, int(qimg.width() * scale))
+        sh = max(1, int(qimg.height() * scale))
+        scaled_img = qimg.scaled(sw, sh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        for q_try in (min(q_top, 85), 60):
+            cand = _try_encode(scaled_img, q_try)
+            if cand and len(cand) <= payload_limit:
+                return cand
+
+    return jpg_bytes
+
+
+def _unique_zipped_path(dst_path: Path) -> Path:
+    zipped_dir = dst_path.parent / "zipped"
+    zipped_dir.mkdir(parents=True, exist_ok=True)
+    cand = zipped_dir / f"{dst_path.stem}_zipped.jpg"
+    if not cand.exists():
+        return cand
+    idx = 1
+    while True:
+        cand_i = zipped_dir / f"{dst_path.stem}_zipped ({idx}).jpg"
+        if not cand_i.exists():
+            return cand_i
+        idx += 1
+
+
+def save_qimage_with_exif(
+    qimg: QImage,
+    dst_path: str,
+    src_path: str = "",
+    quality: int | None = None,
+    apply_limit: bool = True,
+) -> bool:
+    """将 QImage 写入 JPG，并注入 EXIF/XMP/ICC 元数据"""
+    pref_q, limit_30m, _ = get_jpg_export_prefs()
+    start_q = pref_q if quality is None else max(10, min(100, int(quality)))
+    max_bytes = JPG_MAX_PLATFORM_BYTES if (apply_limit and limit_30m) else None
+
+    meta_segs = _extract_jpeg_meta_segments(src_path) if (src_path and os.path.isfile(src_path)) else []
+    meta_payload = b"".join(meta_segs) if meta_segs else b""
+
+    jpg_bytes = _encode_qimage_jpg_under_limit(qimg, start_q, max_bytes, len(meta_payload))
+    if not jpg_bytes:
         return False
-    jpg_bytes = bytes(buf.data())
-    meta_segs = _extract_jpeg_meta_segments(src_path)
-    if meta_segs and jpg_bytes[:2] == b"\xff\xd8":
+
+    if meta_payload and jpg_bytes[:2] == b"\xff\xd8":
         insert_pos = 2
         if len(jpg_bytes) > 4 and jpg_bytes[2:4] == b"\xff\xe0":
             app0_len = int.from_bytes(jpg_bytes[4:6], "big")
             insert_pos = 2 + 2 + app0_len
-        jpg_bytes = jpg_bytes[:insert_pos] + b"".join(meta_segs) + jpg_bytes[insert_pos:]
+        jpg_bytes = jpg_bytes[:insert_pos] + meta_payload + jpg_bytes[insert_pos:]
+
     try:
         with open(dst_path, "wb") as f:
             f.write(jpg_bytes)
         return True
     except Exception:
         return False
+
+
+def save_qimage_with_zipped(qimg: QImage, dst_path: str, src_path: str = "", orig_quality: int = 95) -> bool:
+    """原图按满血质量写入 dst_path；不再自动生成压缩副本（超限改为导出完成时提醒）"""
+    return save_qimage_with_exif(qimg, dst_path, src_path, quality=orig_quality, apply_limit=False)
+
+
+def deliver_jpg_file(src_file: Path, dst_path: Path, meta_src: str = "") -> bool:
+    """现成 JPG 原样拷贝到 dst_path；不再自动重编码压缩（超限改为导出完成时提醒）"""
+    shutil.copy2(src_file, dst_path)
+    return True
 
 def load_photo_qimage(file_path: str, light: bool = False) -> QImage:
     """统一图片解码入口：RAW -> 提取内嵌 JPEG 预览（不解析 RAW）；普通图 -> QImageReader 原图解码。
@@ -1267,6 +1464,10 @@ def parse_photo_exif(file_path: str) -> dict:
         file_mb = p.stat().st_size / (1024 * 1024)
         res["size"] = f"{file_mb:.1f} MB"
 
+        if is_raw_file(file_path):
+            _fill_exif_from_raw(res, file_path)
+            return res
+
         reader = QImageReader(file_path)
         sz = reader.size()
         if sz.isValid():
@@ -1276,8 +1477,6 @@ def parse_photo_exif(file_path: str) -> dict:
             header_data = f.read(524288)  # 读前 512KB
 
         if len(header_data) < 4 or header_data[:2] != b'\xFF\xD8':
-            if is_raw_file(file_path):
-                _fill_exif_from_raw(res, file_path)
             return res
 
         # 辅助解析器：安全提取 TIFF 字符串（兼容 <=4 字节内联与外部偏移）
@@ -2145,24 +2344,46 @@ class FolderCoverTask(QRunnable):
             thumbs_dir = get_thumbs_dir(self.folder_cache_dir)
 
             p_dir = Path(self.folder_path)
-            all_exts = VALID_IMAGE_EXTS | RAW_IMAGE_EXTS
 
-            # 只 stat 1 层挑日期最早的那一张（大概率不是社死集邮照）
-            earliest_fp = None
-            earliest_ts = float("inf")
-            earliest_mt = 0.0
+            # 只 stat 1 层挑日期最早的那一张；严格优先 JPG，只有纯 RAW 目录才退回 RAW
+            earliest_jpg_fp = None
+            earliest_jpg_ts = float("inf")
+            earliest_jpg_mt = 0.0
+            earliest_raw_fp = None
+            earliest_raw_ts = float("inf")
+            earliest_raw_mt = 0.0
+
             for entry in p_dir.iterdir():
-                if not entry.is_file() or entry.suffix.lower() not in all_exts:
+                if not entry.is_file():
                     continue
-                try:
-                    st = entry.stat()
-                    ts = min(st.st_ctime, st.st_mtime)
-                    if ts < earliest_ts:
-                        earliest_ts = ts
-                        earliest_mt = st.st_mtime
-                        earliest_fp = str(entry)
-                except OSError:
-                    continue
+                ext_low = entry.suffix.lower()
+                if ext_low in VALID_IMAGE_EXTS:
+                    try:
+                        st = entry.stat()
+                        ts = min(st.st_ctime, st.st_mtime)
+                        if ts < earliest_jpg_ts:
+                            earliest_jpg_ts = ts
+                            earliest_jpg_mt = st.st_mtime
+                            earliest_jpg_fp = str(entry)
+                    except OSError:
+                        continue
+                elif ext_low in RAW_IMAGE_EXTS and earliest_jpg_fp is None:
+                    try:
+                        st = entry.stat()
+                        ts = min(st.st_ctime, st.st_mtime)
+                        if ts < earliest_raw_ts:
+                            earliest_raw_ts = ts
+                            earliest_raw_mt = st.st_mtime
+                            earliest_raw_fp = str(entry)
+                    except OSError:
+                        continue
+
+            if earliest_jpg_fp is not None:
+                earliest_fp = earliest_jpg_fp
+                earliest_mt = earliest_jpg_mt
+            else:
+                earliest_fp = earliest_raw_fp
+                earliest_mt = earliest_raw_mt
 
             cover_jpg = thumbs_dir / "_folder_cover.jpg"
             empty_flag = thumbs_dir / "_folder_cover.empty"
@@ -2270,6 +2491,9 @@ class AdvancedCardDelegate(QStyledItemDelegate):
         self.burst_groups = {}      # 封面路径 -> 连拍组全部路径列表
         self.cut_set = set()        # 已剪切待移动的文件集合（半透明提示）
         self.categories = {}
+        self.darkroom_tags = {}         # file_path -> [tag_name, ...]
+        self.darkroom_tag_colors = {}   # tag_name -> "#RRGGBB"
+        self.darkroom_tag_order = []    # 权重从高到低的标签名列表
 
     def set_card_size(self, size: QSize):
         self.card_size = size
@@ -2565,6 +2789,50 @@ class AdvancedCardDelegate(QStyledItemDelegate):
             painter.drawText(b_rect, Qt.AlignCenter, b_txt)
             painter.setOpacity(1.0)
 
+        if self.is_darkroom and not self.is_trash_view and not is_dir:
+            raw_tags = self.darkroom_tags.get(file_path, [])
+            if raw_tags:
+                order_idx = {name: i for i, name in enumerate(self.darkroom_tag_order)}
+                sorted_tags = sorted(raw_tags, key=lambda n: order_idx.get(n, 9999))
+                top_tag = sorted_tags[0]
+                extra_cnt = len(sorted_tags) - 1
+
+                t_font = QFont("Segoe UI", 8, QFont.Bold)
+                painter.setFont(t_font)
+                fm_t = QFontMetrics(t_font)
+
+                cur_x = img_rect.left() + 4
+                max_x = img_rect.right() - 4
+                y_pill = img_rect.bottom() - 22
+
+                extra_w = (fm_t.horizontalAdvance(f"+{extra_cnt}") + 10) if extra_cnt > 0 else 0
+                avail_top_w = max(32, max_x - cur_x - (extra_w + 4 if extra_cnt > 0 else 0))
+
+                col_hex = self.darkroom_tag_colors.get(top_tag, "#38bdf8")
+                t_col = QColor(col_hex)
+                full_top_w = fm_t.horizontalAdvance(top_tag) + 18
+                top_w = min(full_top_w, avail_top_w)
+
+                p_rect = QRect(cur_x, y_pill, top_w, 18)
+                painter.setBrush(QColor(14, 14, 18, 220))
+                painter.setPen(QPen(t_col, 1.1))
+                painter.drawRoundedRect(p_rect, 4, 4)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(t_col)
+                painter.drawEllipse(cur_x + 5, y_pill + 6, 6, 6)
+                painter.setPen(QColor("#f4f4f5"))
+                elided_t = fm_t.elidedText(top_tag, Qt.ElideRight, max(8, top_w - 16))
+                painter.drawText(QRect(cur_x + 13, y_pill, top_w - 16, 18), Qt.AlignVCenter | Qt.AlignLeft, elided_t)
+
+                if extra_cnt > 0:
+                    plus_x = cur_x + top_w + 3
+                    m_rect = QRect(plus_x, y_pill, extra_w, 18)
+                    painter.setBrush(QColor(15, 15, 20, 220))
+                    painter.setPen(QPen(QColor("#52525b"), 1.0))
+                    painter.drawRoundedRect(m_rect, 4, 4)
+                    painter.setPen(QColor("#a1a1aa"))
+                    painter.drawText(m_rect, Qt.AlignCenter, f"+{extra_cnt}")
+
         cat_label = self.categories.get(file_path, "") if not is_dir else ""
         if cat_label and not is_burst_stack:
             c_font = QFont("Segoe UI", 8, QFont.Bold)
@@ -2625,9 +2893,147 @@ class AdvancedGalleryView(QListView):
         step_val = int(settings.value("mouse_scroll_step", 60))
         self.verticalScrollBar().setSingleStep(step_val)
 
+        # 连续缩放锚点会话状态（防止列数重排导致基点中途切换抖动）
+        self._zoom_anchor_row = -1
+        self._zoom_anchor_path = None
+        self._zoom_anchor_y_vp = None
+        self._zoom_anchor_is_selected = False
+        self._zoom_anchor_ts = 0.0
+        self._is_zoom_anchoring = False
+        self.verticalScrollBar().valueChanged.connect(self._on_scrollbar_moved_for_anchor)
+
+    def _clear_zoom_anchor(self):
+        self._zoom_anchor_row = -1
+        self._zoom_anchor_path = None
+        self._zoom_anchor_y_vp = None
+        self._zoom_anchor_is_selected = False
+        self._zoom_anchor_ts = 0.0
+
+    def _on_scrollbar_moved_for_anchor(self, _value: int):
+        if not getattr(self, "_is_zoom_anchoring", False):
+            self._clear_zoom_anchor()
+
+    def _find_center_card_index(self) -> QModelIndex:
+        vp = self.viewport()
+        vp_rect = vp.rect()
+        if vp_rect.isEmpty():
+            return QModelIndex()
+        vp_center = vp_rect.center()
+        center_idx = self.indexAt(vp_center)
+        if center_idx.isValid():
+            return center_idx
+
+        best_dist = float("inf")
+        best_idx = QModelIndex()
+        for dy in (0, -24, 24, -48, 48, -80, 80):
+            for dx in (0, -24, 24, -60, 60, -100, 100):
+                pt = QPoint(
+                    max(0, min(vp.width() - 1, vp_center.x() + dx)),
+                    max(0, min(vp.height() - 1, vp_center.y() + dy)),
+                )
+                cand = self.indexAt(pt)
+                if cand.isValid():
+                    r = self.visualRect(cand)
+                    if r.isValid():
+                        d = math.hypot(r.center().x() - vp_center.x(), r.center().y() - vp_center.y())
+                        if d < best_dist:
+                            best_dist = d
+                            best_idx = cand
+            if best_idx.isValid() and best_dist <= max(vp.width(), vp.height()) * 0.25:
+                break
+        return best_idx
+
+    def _is_selected_near_anchor(self, sel_idx: QModelIndex, center_idx: QModelIndex) -> bool:
+        if not sel_idx.isValid():
+            return False
+        vp_rect = self.viewport().rect()
+        if vp_rect.isEmpty():
+            return False
+        sel_rect = self.visualRect(sel_idx)
+        if not sel_rect.isValid():
+            return False
+        if not sel_rect.intersects(vp_rect):
+            return False
+
+        # 以纵向距离为主（列数重排会改变横向位置，不能因此丢掉同排选中图）
+        ref_y = vp_rect.center().y()
+        if center_idx.isValid():
+            c_rect = self.visualRect(center_idx)
+            if c_rect.isValid():
+                ref_y = c_rect.center().y()
+
+        vertical_tol = max(self.base_card_width * 1.45, vp_rect.height() * 0.45)
+        return abs(sel_rect.center().y() - ref_y) <= vertical_tol
+
+    def _pick_zoom_anchor_index(self) -> tuple[QModelIndex, bool, bool]:
+        """返回 (锚点索引, 是否为选中图, 是否复用连续滚动锁定)"""
+        now = time.monotonic()
+        is_continuous = (now - self._zoom_anchor_ts) <= 0.45
+        model = self.model()
+        cur_idx = self.currentIndex()
+
+        # 检查上一次连续滚动锁定的锚点是否仍有效
+        locked_idx = QModelIndex()
+        if is_continuous and model is not None and 0 <= self._zoom_anchor_row < model.rowCount():
+            cand = model.index(self._zoom_anchor_row, 0)
+            if cand.isValid() and cand.data(Qt.UserRole) == self._zoom_anchor_path:
+                locked_idx = cand
+
+        if locked_idx.isValid():
+            # 1) 本来锁的就是当前选中图 -> 全程死锁不动，彻底防列重排抖动
+            if self._zoom_anchor_is_selected and cur_idx.isValid() and cur_idx.row() == locked_idx.row():
+                return locked_idx, True, True
+            # 2) 本来锁的是中心图 -> 若连续滚动期间选中图就在基点附近，优先切过去并锁死选中图
+            if cur_idx.isValid() and self._is_selected_near_anchor(cur_idx, locked_idx):
+                return cur_idx, True, (cur_idx.row() == locked_idx.row())
+            return locked_idx, self._zoom_anchor_is_selected, True
+
+        # 非连续滚动（新一轮缩放起手）：先看选中图是否在中心附近
+        center_idx = self._find_center_card_index()
+        if cur_idx.isValid() and (not center_idx.isValid() or self._is_selected_near_anchor(cur_idx, center_idx)):
+            return cur_idx, True, False
+        return center_idx, False, False
+
     def set_base_card_width(self, width: int):
-        self.base_card_width = max(130, min(420, width))
+        new_width = max(130, min(420, width))
+        if new_width == self.base_card_width:
+            self.recalculate_grid()
+            return
+
+        anchor_idx, is_sel_anchor, reuse_locked_y = self._pick_zoom_anchor_index()
+        anchor_y_in_vp = None
+        if anchor_idx.isValid():
+            if reuse_locked_y and self._zoom_anchor_y_vp is not None:
+                anchor_y_in_vp = self._zoom_anchor_y_vp
+            else:
+                old_rect = self.visualRect(anchor_idx)
+                if old_rect.isValid():
+                    anchor_y_in_vp = old_rect.center().y()
+
+        self.base_card_width = new_width
         self.recalculate_grid()
+
+        if anchor_idx.isValid() and anchor_y_in_vp is not None:
+            self._zoom_anchor_row = anchor_idx.row()
+            self._zoom_anchor_path = anchor_idx.data(Qt.UserRole)
+            self._zoom_anchor_y_vp = anchor_y_in_vp
+            self._zoom_anchor_is_selected = is_sel_anchor
+            self._zoom_anchor_ts = time.monotonic()
+
+            self.executeDelayedItemsLayout()
+            new_rect = self.visualRect(anchor_idx)
+            if new_rect.isValid():
+                bar = self.verticalScrollBar()
+                delta_y = new_rect.center().y() - anchor_y_in_vp
+                target_val = max(bar.minimum(), min(bar.maximum(), int(round(bar.value() + delta_y))))
+                self._is_zoom_anchoring = True
+                try:
+                    bar.setValue(target_val)
+                finally:
+                    self._is_zoom_anchoring = False
+            self.viewport().update()
+        else:
+            self._clear_zoom_anchor()
 
     def wheelEvent(self, event: QWheelEvent):
         # 主界面相册列表：Ctrl+滚轮缩放卡片大小，普通滚轮正常上下滚动相册
@@ -2637,6 +3043,7 @@ class AdvancedGalleryView(QListView):
             self.sig_zoom_requested.emit(step)
             event.accept()
         else:
+            self._clear_zoom_anchor()
             super().wheelEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent):
@@ -2916,26 +3323,6 @@ class MinimapNavigator(QWidget):
             self._handle_mouse_move(event.pos())
 
     def mouseMoveEvent(self, event: QMouseEvent):
-        # 【COD 准星无界漫游】：隐藏光标 + 彻底抹除显示器物理边缘限制！
-        if self.is_aiming:
-            if getattr(self, "_is_warping", False):
-                self._is_warping = False
-                event.accept()
-                return
-
-            cur_global = QCursor.pos()
-            dx = cur_global.x() - self.aim_anchor_global.x()
-            dy = cur_global.y() - self.aim_anchor_global.y()
-
-            if dx != 0 or dy != 0:
-                self._route_pan_delta(QPointF(dx, dy))
-                self._is_warping = True
-                QCursor.setPos(self.aim_anchor_global)  # 瞬间回弹锚点，永远触碰不到屏幕边界！
-
-            event.accept()
-            return
-
-    def mouseMoveEvent(self, event: QMouseEvent):
         if self.is_dragging:
             self._handle_mouse_move(event.pos())
 
@@ -3022,6 +3409,510 @@ class StarRatingBar(QWidget):
                 self.sig_rating_clicked.emit(new_rating)
 
 # ==============================================================================
+# 缩略图 <-> 全图检视器 共享元素过渡动画
+# ==============================================================================
+class PhotoZoomTransition(QWidget):
+    """缩略图 ↔ 全图检视器 共享元素过渡：
+    先在原位盖上不透明遮罩 -> 在遮罩下完成解码/切页/布局 -> 在遮罩上放缩
+    -> 让底部目标画面完成重绘 -> 撤幕。
+
+    遮罩会跨过整个异步加载和页面切换窗口，不能先换页再升幕，也不能
+    update() 后立刻 hide()（update 是异步的，会露出一帧旧底图）。
+    """
+
+    def __init__(self, host: QWidget):
+        super().__init__(host)
+        self._host = host
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.hide()
+
+        self._photo = QPixmap()
+        self._start_rect = QRectF()
+        self._end_rect = QRectF()
+        self._start_angle = 0.0
+        self._end_angle = 0.0
+        self._progress = 0.0
+        self._opening = True
+        self._active = False
+        self._animating = False
+        self._on_finished = None
+        self._duration = 280
+
+        self._curve_open = QEasingCurve(QEasingCurve.OutCubic)
+        self._curve_close = QEasingCurve(QEasingCurve.InCubic)
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.valueChanged.connect(self._on_anim_step)
+        self._anim.finished.connect(self._on_anim_finished)
+        host.installEventFilter(self)
+        # 动画结束后不立刻撤幕：先让最终帧停留一个显示周期，等底层页面
+        # 排队的重绘落地，再由这个定时器负责隐藏遮罩。
+        self._reveal_timer = QTimer(self)
+        self._reveal_timer.setSingleShot(True)
+        self._reveal_timer.setInterval(16)
+        self._reveal_timer.timeout.connect(self._reveal_after_target_painted)
+        # 动画已到位但后台原图/预览还没回来时，在最终画面上叠加旋转加载圈。
+        self._waiting_for_photo = False
+        self._spinner_angle = 0
+        self._spinner_timer = QTimer(self)
+        self._spinner_timer.setInterval(16)
+        self._spinner_timer.timeout.connect(self._advance_spinner)
+
+    def is_running(self) -> bool:
+        return self._active
+
+    def is_animating(self) -> bool:
+        """是否仍在播放缩放帧（结束后等待原图时也为 False，但 is_running 仍为 True）。"""
+        return bool(self._active and self._animating)
+
+    def is_waiting_for_photo(self) -> bool:
+        return bool(self._active and self._waiting_for_photo)
+
+    def _loading_indicator_rect(self) -> QRect:
+        cx, cy = self.width() // 2, self.height() // 2
+        return QRect(cx - 82, cy - 58, 164, 116)
+
+    def _start_loading_indicator(self):
+        if not self._waiting_for_photo:
+            self._waiting_for_photo = True
+            self._spinner_angle = 0
+        if not self._spinner_timer.isActive():
+            self._spinner_timer.start()
+        # 只刷新加载圈所在的小区域，避免 4K 原图每 16ms 整屏重画拖慢加载。
+        self.update(self._loading_indicator_rect())
+
+    def _stop_loading_indicator(self):
+        was_waiting = self._waiting_for_photo
+        self._spinner_timer.stop()
+        self._waiting_for_photo = False
+        if was_waiting:
+            self.update(self._loading_indicator_rect())
+
+    def _advance_spinner(self):
+        if not self._waiting_for_photo:
+            self._spinner_timer.stop()
+            return
+        self._spinner_angle = (self._spinner_angle + 6) % 360
+        self.update(self._loading_indicator_rect())
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        event.accept()
+
+    def wheelEvent(self, event):
+        event.accept()
+
+    def keyPressEvent(self, event):
+        event.accept()
+
+    def eventFilter(self, watched, event):
+        if watched is self._host and event.type() == QEvent.Resize and self._active:
+            self.setGeometry(self._host.rect())
+            if self._animating and self._anim.state() == QAbstractAnimation.State.Running:
+                # 窗口尺寸变了，旧落点已经失效，直接完成并交给新的最终布局。
+                self._anim.stop()
+                self._on_anim_finished()
+            elif self.isVisible():
+                # 正在后台准备/加载：只跟着扩幕，保留 _active 状态。
+                self.repaint()
+        return super().eventFilter(watched, event)
+
+    def _display_pixels_for_rect(self, rect: QRectF) -> int:
+        """当前显示目标实际需要的长边像素，至少保留 1400px 的轻量飞行档。"""
+        try:
+            dpr = float(self._host.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        logical_long_edge = max(rect.width(), rect.height())
+        return max(1400, int(math.ceil(logical_long_edge * max(1.0, dpr))))
+
+    @staticmethod
+    def _prepare_photo(photo, min_long_edge: int = 1400) -> QPixmap:
+        """按目标显示尺寸预烘焙飞行图，既避免千万像素图每帧缩放，也避免
+        4K/高分屏上固定缩到 1400px 后在撤幕时突然由模糊跳成清晰。"""
+        pm = photo if isinstance(photo, QPixmap) else QPixmap()
+        limit = max(1400, int(min_long_edge))
+        if not pm.isNull() and max(pm.width(), pm.height()) > limit:
+            try:
+                scaled = pm.scaled(QSize(limit, limit), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                if not scaled.isNull():
+                    pm = scaled
+            except Exception:
+                pass
+        return pm
+
+    def cover_transition(self, *, opening: bool, photo: QPixmap,
+                         start_rect: QRectF, start_angle: float = 0.0,
+                         duration: int | None = None, on_finished=None):
+        """第一步：立即原位升幕并同步画到屏幕上。
+
+        此函数返回后调用者才能改页面、隐藏控件、启动会阻塞的解码/布局。
+        photo 应优先传当前网格里真正显示的小图；加载期间它留在幕布上，
+        因此底层无论怎么重排都不可见。
+        """
+        self._anim.stop()
+        self._reveal_timer.stop()
+        self._stop_loading_indicator()
+        self._active = True
+        self._animating = False
+        self._opening = bool(opening)
+        self._start_rect = QRectF(start_rect)
+        self._end_rect = QRectF(start_rect)
+        self._start_angle = float(start_angle)
+        self._end_angle = float(start_angle)
+        self._progress = 0.0
+        self._on_finished = on_finished
+        # 开场先按起始照片的实际显示像素烘焙；返回模式在动画缩小时复用
+        # 同一张清晰底图，避免第一帧从清晰突然跳成固定 1400px 的软化版。
+        self._photo = self._prepare_photo(photo, self._display_pixels_for_rect(self._start_rect))
+
+        default_ms = 280 if self._opening else 220
+        self._duration = default_ms if duration is None else max(1, int(duration))
+
+        # 先用不透明属性遮挡底层；收尾时临时关闭，让底层目标画面能在幕布
+        # 仍然可见时同步重绘，避免撤幕后的第一帧读到旧 backing store。
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setGeometry(self._host.rect())
+        self.show()
+        self.raise_()
+        self.setFocus(Qt.OtherFocusReason)
+        # 必须同步上屏。只 show()/update() 会排进事件队列，随后同步解码或
+        # load_context 期间旧网格/已切出的新页仍有机会被合成器显示一帧。
+        self.repaint()
+
+    def animate_to(self, *, photo: QPixmap, end_rect: QRectF,
+                   end_angle: float = 0.0, duration: int | None = None):
+        """第二步：底层页面已准备好后，在已上屏的幕布上播放放缩动画。"""
+        if not self._active:
+            return
+        self._end_rect = QRectF(end_rect)
+        self._end_angle = float(end_angle)
+        self._progress = 0.0
+        if self._opening or self._photo.isNull():
+            # 放大从缩略图换成全图：按终点大图的真实显示像素重建飞行图。
+            self._photo = self._prepare_photo(photo, self._display_pixels_for_rect(self._end_rect))
+        # 切页过程可能重新 raise 了子控件；这里再次置顶并贴合宿主即可。
+        self.setGeometry(self._host.rect())
+        self.raise_()
+        dur_ms = self._duration if duration is None else max(1, int(duration))
+        self._animating = True
+        self._anim.setDuration(dur_ms)
+        self._anim.start()
+
+    def finish_transition_now(self):
+        """跳过剩余动画，仍走正常的回调、目标重绘、延迟撤幕流程。"""
+        if not self._active:
+            return
+        self._anim.stop()
+        self._reveal_timer.stop()
+        self._progress = 1.0
+        self._on_anim_finished()
+
+    def replace_photo(self, photo: QPixmap):
+        """原图在动画结束前/后到达时，在原位换成已按显示尺寸烘焙好的清晰图。"""
+        if not self._active:
+            return
+        self._stop_loading_indicator()
+        self._photo = photo if isinstance(photo, QPixmap) else QPixmap()
+        self.repaint()
+
+    def cancel_transition(self):
+        """不触发回调，直接丢弃遮罩（仅用于底层页面尚未切走时的异常回滚）。"""
+        self._anim.stop()
+        self._reveal_timer.stop()
+        self._stop_loading_indicator()
+        self._animating = False
+        self._active = False
+        self._on_finished = None
+        self.hide()
+        self._photo = QPixmap()
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def _on_anim_step(self, value):
+        if not self._active or not self._animating:
+            return
+        self._progress = float(value)
+        self.update()
+
+    def _on_anim_finished(self):
+        if not self._active:
+            return
+        self._progress = 1.0
+        self._animating = False
+        callback = self._on_finished
+        # 先把最终帧留在幕布上，再让底层新页面完成重绘。不能在这里立刻
+        # hide()：callback 里的 update() 是异步的，Qt 还没画完最终页面，
+        # 撤幕就会露出旧的 backing store。关闭不透明标志让底层也能接收绘制。
+        self.setAttribute(Qt.WA_OpaquePaintEvent, False)
+        self.update()
+        should_reveal = True
+        try:
+            if callback is not None:
+                # 回调可以返回 False：动画已经到位，但后台原图还没回来，
+                # 此时让遮罩停在最终帧，等原图到达后再次 finish_transition_now()。
+                should_reveal = callback() is not False
+        except Exception:
+            self._stop_loading_indicator()
+            self._on_finished = None
+            self._reveal_timer.start()
+            raise
+        if should_reveal:
+            self._stop_loading_indicator()
+            self._on_finished = None
+            # 幕布仍停在 progress=1 的完整最终帧上；先让事件循环把底层
+            # （检视器/画廊/顶栏）排队的绘制全部执行，再撤幕，二者不抢同一帧。
+            self._reveal_timer.start()
+        else:
+            # 回调明确表示原图仍未就绪：停在最终缩放帧并开始播放加载圈。
+            self._start_loading_indicator()
+
+    def _reveal_after_target_painted(self):
+        if not self._active:
+            return
+        self._active = False
+        self._stop_loading_indicator()
+        self.hide()
+        self._photo = QPixmap()
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def _paint_loading_indicator(self, painter: QPainter):
+        """在最终缩放帧中央叠加高对比加载圈，原图到达后由 replace_photo 停止。"""
+        cx, cy = self.width() // 2, self.height() // 2
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        box = QRectF(cx - 72, cy - 46, 144, 92)
+        painter.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
+        painter.setBrush(QColor(9, 9, 11, 215))
+        painter.drawRoundedRect(box, 14, 14)
+
+        ring = QRectF(cx - 17, cy - 31, 34, 34)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(148, 163, 184, 85), 3.2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawEllipse(ring)
+        painter.setPen(QPen(QColor("#38bdf8"), 3.2, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(ring, int(-self._spinner_angle * 16), int(-108 * 16))
+
+        font = QFont("Segoe UI", 9)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#e4e4e7"))
+        painter.drawText(QRectF(cx - 68, cy + 8, 136, 24), Qt.AlignCenter, "正在加载原图…")
+        painter.restore()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        # 整屏纯黑底色，彻底遮住底下的菜单和卡片
+        painter.fillRect(self.rect(), QColor("#050507"))
+
+        if not self._photo.isNull():
+            t = max(0.0, min(1.0, self._progress))
+            eased = self._curve_open.valueForProgress(t) if self._opening else self._curve_close.valueForProgress(t)
+            a, b = self._start_rect, self._end_rect
+            rect = QRectF(
+                a.x() + (b.x() - a.x()) * eased,
+                a.y() + (b.y() - a.y()) * eased,
+                a.width() + (b.width() - a.width()) * eased,
+                a.height() + (b.height() - a.height()) * eased,
+            )
+            if rect.width() > 0.5 and rect.height() > 0.5:
+                src_rect = QRectF(0.0, 0.0, float(self._photo.width()), float(self._photo.height()))
+                angle = self._start_angle + (self._end_angle - self._start_angle) * eased
+                painter.save()
+                painter.setRenderHint(QPainter.Antialiasing, True)
+                painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                if abs(angle) <= 1e-4:
+                    painter.drawPixmap(rect, self._photo, src_rect)
+                else:
+                    painter.translate(rect.center())
+                    painter.rotate(angle)
+                    painter.drawPixmap(
+                        QRectF(-rect.width() / 2.0, -rect.height() / 2.0, rect.width(), rect.height()),
+                        self._photo,
+                        src_rect,
+                    )
+                painter.restore()
+
+        # 即使没有缩略图（纯黑幕）或者图片还没回来，最后也要把加载圈画在上面。
+        if self._waiting_for_photo:
+            self._paint_loading_indicator(painter)
+
+
+def _viewer_display_rect_in_host(viewer, host: QWidget) -> QRectF:
+    """当前检视器中照片实际绘制的矩形（宿主窗口坐标），用于动画起点/落点。"""
+    try:
+        if getattr(viewer, "compare_mode", False):
+            return QRectF()
+        disp = viewer._get_display_pixmap()
+        if disp is None or disp.isNull():
+            return QRectF()
+        base_sz = viewer._get_base_scaled_size()
+        if base_sz.width() <= 0 or base_sz.height() <= 0:
+            return QRectF()
+        draw_w = base_sz.width() * viewer.zoom_factor
+        draw_h = base_sz.height() * viewer.zoom_factor
+        win_w, win_h = viewer.width(), viewer._view_height()
+        x = (win_w - draw_w) / 2.0 + viewer.pan_offset.x()
+        y = (win_h - draw_h) / 2.0 + viewer.pan_offset.y()
+        origin = viewer.mapTo(host, QPoint(0, 0))
+        return QRectF(origin.x() + x, origin.y() + y, draw_w, draw_h)
+    except Exception:
+        return QRectF()
+
+
+def _viewer_fit_rect_for_size_in_host(viewer, image_size: QSize, host: QWidget) -> QRectF:
+    """按给定像素尺寸预测检视器在“适配窗口”状态下的照片矩形。
+
+    放大动画现在不等原图解码：先用缩略图的宽高比与检视器当前已压实的
+    几何算出落点，动画立刻开始，后台再把真实原图填进这个视口。
+    """
+    try:
+        if getattr(viewer, "compare_mode", False):
+            return QRectF()
+        pix_w, pix_h = int(image_size.width()), int(image_size.height())
+        if pix_w <= 0 or pix_h <= 0:
+            return QRectF()
+        win_w, win_h = viewer.width(), viewer._view_height()
+        if win_w <= 0 or win_h <= 0:
+            return QRectF()
+        scale = min(win_w / float(pix_w), win_h / float(pix_h))
+        draw_w = pix_w * scale
+        draw_h = pix_h * scale
+        origin = viewer.mapTo(host, QPoint(0, 0))
+        return QRectF(
+            origin.x() + (win_w - draw_w) / 2.0,
+            origin.y() + (win_h - draw_h) / 2.0,
+            draw_w, draw_h,
+        )
+    except Exception:
+        return QRectF()
+
+
+def _gallery_thumb_rect_in_host(gallery, index, cover_path: str, image_size: QSize, host: QWidget):
+    """按 delegate 的真实绘制规则计算缩略图照片的矩形（宿主坐标）与初始角度。"""
+    if not index.isValid():
+        return QRectF(), 0.0
+    delegate = getattr(gallery, "delegate", None)
+    if delegate is None:
+        return QRectF(), 0.0
+    vr = gallery.visualRect(index)
+    if not vr.isValid() or vr.isEmpty():
+        return QRectF(), 0.0
+    try:
+        ox = int(getattr(delegate, "offset_x", 0))
+        rect = QRect(vr.left() + 4 + ox, vr.top() + 4, vr.width() - 8, vr.height() - 8)
+        img_rect = QRect(rect.left() + 6, rect.top() + 6, rect.width() - 12, rect.height() - 28 - 10)
+        if img_rect.width() <= 0 or img_rect.height() <= 0:
+            return QRectF(), 0.0
+        w, h = int(image_size.width()), int(image_size.height())
+        burst_list = getattr(delegate, "burst_groups", {}).get(cover_path)
+        is_burst = bool(burst_list and len(burst_list) > 1)
+        if is_burst:
+            max_sw = int(img_rect.width() * 0.82)
+            max_sh = int(img_rect.height() * 0.82)
+            if w > 0 and h > 0:
+                sc = min(max_sw / float(w), max_sh / float(h))
+                pw, ph = w * sc, h * sc
+            else:
+                pw, ph = float(max_sw), float(max_sh)
+            cx, cy = img_rect.center().x(), img_rect.center().y()
+            local = QRectF(cx - pw / 2.0, cy - ph / 2.0, pw, ph)
+            angle = -1.0
+        else:
+            if w > 0 and h > 0:
+                scaled = QSize(w, h)
+                scaled.scale(img_rect.size(), Qt.KeepAspectRatio)
+                pw, ph = float(scaled.width()), float(scaled.height())
+            else:
+                pw, ph = float(img_rect.width()), float(img_rect.height())
+            x = img_rect.left() + (img_rect.width() - pw) / 2.0
+            y = img_rect.top() + (img_rect.height() - ph) / 2.0
+            local = QRectF(x, y, pw, ph)
+            angle = 0.0
+        origin = gallery.viewport().mapTo(host, QPoint(0, 0))
+        local.translate(origin.x(), origin.y())
+        return local, angle
+    except Exception:
+        return QRectF(), 0.0
+
+
+# ==============================================================================
+# 大图后台装载：解码 / EXIF / AF / 人脸雷达全部离开 GUI 线程
+# ==============================================================================
+class _ViewerPhotoLoadSignals(QObject):
+    loaded = Signal(int, str, object)
+
+
+class _ViewerPhotoLoadTask(QRunnable):
+    """后台产出检视器所需的全尺寸 QImage、展示数据与轻量飞行预览图。
+
+    只创建 QImage，不碰任何 QWidget / QPixmap；回到 GUI 线程后再转换。
+    使用已解码并转正的 QImage 直接做脸部定位，不再像旧 JPG 路径那样把
+    同一张大图从磁盘完整解码第二遍。
+    """
+
+    def __init__(self, generation: int, file_path: str, preview_long_edge: int):
+        super().__init__()
+        self.generation = int(generation)
+        self.file_path = str(file_path)
+        self.preview_long_edge = max(1400, int(preview_long_edge))
+        self.signals = _ViewerPhotoLoadSignals()
+
+    def run(self):
+        payload = None
+        try:
+            file_path = self.file_path
+            rating = 0
+            try:
+                rating = int(parse_photo_rating(file_path))
+            except Exception:
+                rating = 0
+            img = load_photo_qimage(file_path)
+            if not img.isNull():
+                is_raw = is_raw_file(file_path)
+                if is_raw:
+                    orientation = extract_raw_orientation(file_path)
+                else:
+                    _, orientation = extract_exif_thumb_and_orientation(file_path)
+                af_boxes = extract_canon_af_points(file_path, orientation)
+                # 对普通 JPG 也复用已经解码/转正好的 QImage，去掉第二次整图解码。
+                loc_res = FocusInspector.locate_target_from_qimage(img, af_boxes)
+                target_desc = loc_res.get("target_desc", "画面中心")
+                if is_raw and target_desc == "画面中心":
+                    target_desc = "RAW 内嵌预览 (居中)"
+                if max(img.width(), img.height()) > self.preview_long_edge:
+                    preview = img.scaled(
+                        QSize(self.preview_long_edge, self.preview_long_edge),
+                        Qt.KeepAspectRatio, Qt.SmoothTransformation,
+                    )
+                else:
+                    preview = img
+                payload = {
+                    "path": file_path,
+                    "image": img,
+                    "preview_image": preview,
+                    "rating": rating,
+                    "is_raw": is_raw,
+                    "af_boxes": af_boxes,
+                    "loc_res": loc_res,
+                    "target_desc": target_desc,
+                }
+        except Exception:
+            payload = None
+        try:
+            self.signals.loaded.emit(self.generation, self.file_path, payload)
+        except RuntimeError:
+            pass
+
+
+# ==============================================================================
 # 单张大图检视工作台（装载【R 键视网膜级眼部定焦特写】）
 # ==============================================================================
 class SinglePhotoViewer(QWidget):
@@ -3034,6 +3925,8 @@ class SinglePhotoViewer(QWidget):
     sig_throw_trash_requested = Signal(str)
     sig_restore_trash_requested = Signal(str)
     sig_delete_perm_requested = Signal(str)
+    sig_tag_popup_requested = Signal(str)
+    sig_async_photo_ready = Signal(str)
 
     def __init__(self, parent=None, is_darkroom=False, cull_mode="reject"):
         super().__init__(parent)
@@ -3051,6 +3944,17 @@ class SinglePhotoViewer(QWidget):
         self.is_dragging = False
         self.last_mouse_pos = QPoint()
         self.is_pure_fullscreen = False
+        # 缩略图 ↔ 全图过渡动画期间临时隐藏本控件绘制，由 PhotoZoomTransition 接管画面
+        self._zoom_transition_cover = False
+        # 从缩略图打开时：GUI 只做换页/布局并立即播放动画，重活交给后台任务。
+        self._async_load_generation = 0
+        self._async_load_path = ""
+        self._async_load_done_generation = -1
+        self._async_load_payload = None
+        self._async_preview_pixmap = QPixmap()
+        self._async_load_tasks = set()
+        self._async_load_pool = QThreadPool(self)
+        self._async_load_pool.setMaxThreadCount(1)
 
         # 【核心特写状态机】
         self.is_eye_zoom_mode = False
@@ -3077,10 +3981,15 @@ class SinglePhotoViewer(QWidget):
         self.lock_viewport_on_switch = False
 
         self._init_overlays()
-        # COD 狙击手长按开镜状态机 (Hold-to-ADS + 可变倍率滚轮调焦)
+        # COD 狙击手长按开镜状态机 (Hold-to-ADS + 可变倍率滚轮调焦 + FPS 中心锁鼠标)
         self.is_aiming = False
         self.aim_zoom_factor = 3.0  # 默认 300% 战术狙击倍率
         self._pre_aim_state = None
+        self._is_warping = False
+        self._aim_panned = False
+        self._aim_restore_global = QPoint()
+        self.aim_anchor_global = QPoint()
+        self.aim_anchor_local = QPointF()
         self.show_af_points = True
         self.current_af_boxes = []
 
@@ -3241,7 +4150,11 @@ class SinglePhotoViewer(QWidget):
         self.btn_grid_toggle.clicked.connect(self._cycle_grid_mode)
 
         self.crop_active = False
-        self.crop_ratio_mode = "4:5"  # "free", "4:5", "3:4", "1:1", "9:16", "16:9", "custom"
+        self.crop_preview_active = False
+        self._committed_crop_rect = None
+        self._committed_crop_photo_path = ""
+        self._crop_preview_pixmap = QPixmap()
+        self.crop_ratio_mode = "4:5"
         self.crop_target_aspect = 4.0 / 5.0
         self.norm_crop_rect = QRectF(0.1, 0.05, 0.8, 0.9)  # 相对于原图的归一化裁切矩形 (0.0~1.0)
         self.crop_drag_mode = None  # 'move', 'top', 'bottom', 'left', 'right', 'tl', 'tr', 'bl', 'br'
@@ -3250,8 +4163,14 @@ class SinglePhotoViewer(QWidget):
 
         self.btn_crop_toggle = QPushButton("🔲 裁切")
         self.btn_crop_toggle.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid transparent; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #d4d4d8; } QPushButton:hover { background-color: #27272e; color: #38bdf8; }")
-        self.btn_crop_toggle.setToolTip(f"预裁剪交互模式 ({load_shortcuts().get('precrop', 'W')})")
+        self.btn_crop_toggle.setToolTip(f"预裁剪交互模式 ({load_shortcuts().get('precrop', 'W')}) · 框选后按 Enter 预览裁切")
         self.btn_crop_toggle.clicked.connect(self._toggle_crop_active)
+
+        self.btn_crop_preview = QPushButton("✂️ 裁切预览")
+        self.btn_crop_preview.setVisible(False)
+        self.btn_crop_preview.setStyleSheet("QPushButton { background-color: #143521; border: 1px solid #16a34a; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #4ade80; } QPushButton:hover { background-color: #15803d; color: #ffffff; }")
+        self.btn_crop_preview.setToolTip("点击切换查看裁切后成片状态 / 原图状态（切图后自动失效）")
+        self.btn_crop_preview.clicked.connect(self._on_crop_preview_btn_clicked)
 
         # ---------------- RAW 物理三档切换开关 (不解 / 放大解 / 全解) ----------------
         self._RAW_MODES = ["eye_zoom", "full", "fast"]
@@ -3273,12 +4192,15 @@ class SinglePhotoViewer(QWidget):
         self.combo_crop_ratio = QComboBox()
         self.combo_crop_ratio.setVisible(False)
         self.combo_crop_ratio.setFixedHeight(22)
+        self.combo_crop_ratio.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.combo_crop_ratio.setMinimumWidth(118)
+        self.combo_crop_ratio.view().setMinimumWidth(140)
         self.combo_crop_ratio.setStyleSheet("""
             QComboBox {
                 background-color: #141418;
                 border: 1px solid #0284c7;
                 border-radius: 2px;
-                padding: 1px 4px;
+                padding: 1px 18px 1px 8px;
                 color: #38bdf8;
                 font-weight: bold;
                 font-size: 11px;
@@ -3288,8 +4210,15 @@ class SinglePhotoViewer(QWidget):
                 border: 1px solid #3f3f46;
                 selection-background-color: #0284c7;
                 color: #f4f4f5;
+                padding: 4px;
+            }
+            QComboBox QAbstractItemView::item {
+                padding: 4px 10px;
+                min-height: 22px;
             }
         """)
+        self.combo_crop_ratio.addItem("3:2 (相机横屏)", "3:2")
+        self.combo_crop_ratio.addItem("2:3 (相机竖屏)", "2:3")
         self.combo_crop_ratio.addItem("4:5 (小红书)", "4:5")
         self.combo_crop_ratio.addItem("3:4 (人像)", "3:4")
         self.combo_crop_ratio.addItem("1:1 (正方形)", "1:1")
@@ -3304,6 +4233,8 @@ class SinglePhotoViewer(QWidget):
         self.lbl_crop_live_ratio.setVisible(False)
         self.lbl_crop_live_ratio.setAlignment(Qt.AlignCenter)
         self.lbl_crop_live_ratio.setStyleSheet("QLabel { background-color: #142231; color: #38bdf8; border: 1px solid #0369a1; border-radius: 2px; font-size: 11px; font-weight: bold; padding: 2px 8px; min-height: 20px; max-height: 20px; font-family: Consolas, monospace; }")
+
+        self._load_crop_preferences()
 
         # 6. 左下角精炼浮动工具条
         self.tool_box = QFrame(self)
@@ -3321,6 +4252,14 @@ class SinglePhotoViewer(QWidget):
         self.btn_mark_toggle.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid #3f3f46; border-radius: 3px; font-weight: 600; font-size: 11px; padding: 4px 10px; color: #38bdf8; } QPushButton:hover { background-color: #27272a; }")
         self.btn_mark_toggle.clicked.connect(self._on_mark_toggle_clicked)
         tool_layout.addWidget(self.btn_mark_toggle)
+
+        self.btn_tag_popup = QPushButton("🏷️ 标签 [E]", self.tool_box)
+        self.btn_tag_popup.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid #3f3f46; border-radius: 3px; font-weight: 600; font-size: 11px; padding: 4px 10px; color: #f4f4f5; } QPushButton:hover { background-color: #27272a; border-color: #38bdf8; color: #38bdf8; }")
+        self.btn_tag_popup.setToolTip("打开/编辑自定义标签悬浮窗 (快捷键: E)")
+        self.btn_tag_popup.setFocusPolicy(Qt.NoFocus)
+        self.btn_tag_popup.setVisible(self.is_darkroom)
+        self.btn_tag_popup.clicked.connect(lambda: self.sig_tag_popup_requested.emit(self.get_active_path()) if self.get_active_path() else None)
+        tool_layout.addWidget(self.btn_tag_popup)
 
         # 丢废片篓按钮
         self.btn_throw_trash = QPushButton("🗑️ 丢废片篓", self.tool_box)
@@ -3394,7 +4333,7 @@ class SinglePhotoViewer(QWidget):
         # 【全键盘驾驶舱防线】彻底剥夺所有悬浮/工具按钮的键盘焦点，杜绝方向键被抢！
         for b in (self.btn_back, self.btn_eye_zoom, self.btn_af_toggle, self.btn_compare,
                   self.btn_compare_sync, self.btn_lock_viewport,
-                  self.btn_grid_toggle, self.btn_crop_toggle, self.btn_cinema_fullscreen, self.btn_filmstrip_toggle,
+                  self.btn_grid_toggle, self.btn_crop_toggle, self.btn_crop_preview, self.btn_cinema_fullscreen, self.btn_filmstrip_toggle,
                   self.btn_mark_toggle, self.btn_prev, self.btn_next, self.btn_cmp_left_next,
                   self.btn_cmp_right_prev, self.btn_zoom_menu):
             b.setFocusPolicy(Qt.NoFocus)
@@ -3406,8 +4345,9 @@ class SinglePhotoViewer(QWidget):
         super().showEvent(event)
         # 页面再次切回进入时，确保所有控件重新核准坐标，杜绝隐藏进入后按钮沉底消失
         self._relayout_overlays()
-        QTimer.singleShot(0, self._relayout_overlays)
-        self.setFocus()
+        if not getattr(self, "_zoom_transition_cover", False):
+            QTimer.singleShot(0, self._relayout_overlays)
+            self.setFocus()
 
     def _relayout_overlays(self):
         w, h = self.width(), self.height()
@@ -3509,14 +4449,77 @@ class SinglePhotoViewer(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._relayout_overlays()
-        QTimer.singleShot(0, self._relayout_overlays)
+        if not getattr(self, "_zoom_transition_cover", False):
+            QTimer.singleShot(0, self._relayout_overlays)
         self._clamp_pan_offset()
 
     def _on_viewer_filter_toggled(self, checked: bool):
         self.sig_filter_mode_toggled.emit(checked)
 
+    def invalidate_async_photo_load(self):
+        """让正在跑的旧装载结果失效（换图、退出或回退后绝不回写旧照片）。"""
+        self._async_load_generation += 1
+        self._async_load_path = ""
+        self._async_load_done_generation = -1
+        self._async_load_payload = None
+        self._async_preview_pixmap = QPixmap()
+
+    def is_async_photo_pending(self) -> bool:
+        return bool(self._async_load_path)
+
+    def has_ready_async_photo_load(self) -> bool:
+        return bool(
+            self._async_load_path
+            and self._async_load_done_generation == self._async_load_generation
+        )
+
+    def start_async_photo_load(self, preview_long_edge: int) -> bool:
+        """开始后台解码当前照片；立即返回，GUI 线程同时播放放缩动画。"""
+        self.invalidate_async_photo_load()
+        path = self.get_active_path()
+        if not path:
+            return False
+        generation = self._async_load_generation
+        self._async_load_path = path
+        task = _ViewerPhotoLoadTask(generation, path, preview_long_edge)
+        # 留住 QRunnable / Signals 的 Python 引用，防止线程还没跑完就被 GC。
+        self._async_load_tasks.add(task)
+        task.signals.loaded.connect(
+            lambda gen, p, payload, t=task: self._on_async_photo_loaded(gen, p, payload, t)
+        )
+        self._async_load_pool.start(task)
+        return True
+
+    def _on_async_photo_loaded(self, generation: int, path: str, payload, task=None):
+        if task is not None:
+            # 和缩略图线程一样留一个短缓冲，等 run() 真正退出后再释放 Python 引用。
+            QTimer.singleShot(200, lambda t=task: self._async_load_tasks.discard(t))
+        if generation != self._async_load_generation or path != self._async_load_path:
+            return
+        self._async_load_done_generation = generation
+        self._async_load_payload = payload
+        self.sig_async_photo_ready.emit(path)
+
+    def consume_async_photo_load(self):
+        """取回后台结果并应用到检视器。未就绪返回 None；失败返回空 QPixmap。"""
+        if not self.has_ready_async_photo_load():
+            return None
+        payload = self._async_load_payload
+        self._async_load_path = ""
+        self._async_load_done_generation = -1
+        self._async_load_payload = None
+        self._async_preview_pixmap = QPixmap()
+        if payload is None:
+            # 后台解码失败：保持旧路径的兜底行为（显示“无法解析原图数据”）。
+            self._load_current_photo()
+            return QPixmap()
+        self._load_current_photo(preloaded=payload)
+        return QPixmap(self._async_preview_pixmap)
+
     def load_context(self, index: int, photo_list: list, thumb_cache=None, is_marked: bool = False, is_trash_view: bool = False,
-                     burst_group_photos: list | None = None, full_photo_list: list | None = None):
+                     burst_group_photos: list | None = None, full_photo_list: list | None = None,
+                     defer_photo: bool = False):
+        self.invalidate_async_photo_load()
         self.photo_list = list(photo_list)
         self.current_index = index
         self.is_trash_view_mode = is_trash_view
@@ -3539,6 +4542,8 @@ class SinglePhotoViewer(QWidget):
             self.btn_perm_delete_single.setVisible(is_trash_view and self.is_darkroom)
             self.btn_throw_trash.setVisible((not is_trash_view) and self.is_darkroom)
             self.btn_mark_toggle.setVisible(not is_trash_view)
+        if hasattr(self, "btn_tag_popup"):
+            self.btn_tag_popup.setVisible(self.is_darkroom and not is_trash_view)
 
         # 换目录/换上下文时退出对比模式
         self.compare_mode = False
@@ -3572,7 +4577,16 @@ class SinglePhotoViewer(QWidget):
         self.btn_prev.setVisible(has_multiple and not self.is_pure_fullscreen)
         self.btn_next.setVisible(has_multiple and not self.is_pure_fullscreen)
 
-        self._load_current_photo()
+        if defer_photo:
+            # 先把上下文/工具栏切好，照片本体留到后台任务完成后补入。
+            # 调用方只在普通“适配窗口”打开时走这里，目标矩形按 zoom=1/pan=0 预测。
+            self._invalidate_crop_on_switch()
+            self.current_pixmap = QPixmap()
+            self._sooc_pixmap = QPixmap()
+            self.zoom_factor = 1.0
+            self.pan_offset = QPointF(0, 0)
+        else:
+            self._load_current_photo()
         self.update_mark_ui(is_marked)
 
     def update_mark_ui(self, is_marked: bool):
@@ -3632,29 +4646,64 @@ class SinglePhotoViewer(QWidget):
         if p and self.is_darkroom:
             self.sig_delete_perm_requested.emit(p)
 
-    def _load_current_photo(self):
+    def update_tag_badge(self, tags: list):
+        if not hasattr(self, "btn_tag_popup"):
+            return
+        if tags:
+            self.btn_tag_popup.setText(f"🏷️ 标签 ({len(tags)}) [E]")
+            self.btn_tag_popup.setStyleSheet("QPushButton { background-color: #0c4a6e; border: 1px solid #38bdf8; border-radius: 3px; font-weight: 600; font-size: 11px; padding: 4px 10px; color: #38bdf8; } QPushButton:hover { background-color: #0369a1; color: #ffffff; }")
+        else:
+            self.btn_tag_popup.setText("🏷️ 标签 [E]")
+            self.btn_tag_popup.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid #3f3f46; border-radius: 3px; font-weight: 600; font-size: 11px; padding: 4px 10px; color: #f4f4f5; } QPushButton:hover { background-color: #27272a; border-color: #38bdf8; color: #38bdf8; }")
+
+    def _load_current_photo(self, preloaded=None):
+        self._invalidate_crop_on_switch()
         if not (0 <= self.current_index < len(self.photo_list)):
             return
 
         file_path = self.photo_list[self.current_index]
         _crashlog(f"[viewer] load_photo {file_path}")
-        rating_val = parse_photo_rating(file_path)
+        if preloaded is not None:
+            rating_val = int(preloaded.get("rating", 0))
+            img = preloaded.get("image")
+            if not isinstance(img, QImage):
+                img = QImage()
+            is_raw = bool(preloaded.get("is_raw", False))
+        else:
+            rating_val = parse_photo_rating(file_path)
+            img = load_photo_qimage(file_path)
+            is_raw = is_raw_file(file_path)
         self.star_bar.set_rating(rating_val)
         star_str = "  " + "★" * rating_val if rating_val > 0 else ""
         self.lbl_filename.setText(f"{Path(file_path).name}{star_str}")
 
-        img = load_photo_qimage(file_path)
         _crashlog(f"[viewer] 解码完成 {img.width()}x{img.height()} null={img.isNull()}")
         self.current_pixmap = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
         self._sooc_pixmap = QPixmap(self.current_pixmap)
+        if preloaded is not None:
+            preview_img = preloaded.get("preview_image")
+            if isinstance(preview_img, QImage) and not preview_img.isNull():
+                if preview_img is img:
+                    self._async_preview_pixmap = QPixmap(self.current_pixmap)
+                else:
+                    self._async_preview_pixmap = QPixmap.fromImage(preview_img)
+            else:
+                self._async_preview_pixmap = QPixmap(self.current_pixmap)
 
         # RAW 硬件解析策略只在系统设置中调节，大图界面永久不显示按钮
         self.btn_raw_mode_toggle.setVisible(False)
-        if is_raw_file(file_path):
+        if is_raw:
             if is_raw_decode_enabled() and get_raw_decode_scope() == "full":
                 self._trigger_raw_fusion_if_needed(file_path, force=True, half_size=False)
 
-        if is_raw_file(file_path):
+        if preloaded is not None:
+            # 解码、EXIF/AF 与脸部定位已在后台任务中完成，GUI 只落地结果。
+            self.current_af_boxes = list(preloaded.get("af_boxes") or [])
+            loc_res = preloaded.get("loc_res") or {}
+            self.current_target_norm = loc_res.get("target_norm", (0.5, 0.5))
+            self.current_target_desc = preloaded.get("target_desc") or loc_res.get("target_desc", "画面中心")
+            self.current_face_rect = loc_res.get("debug_face_rect")
+        elif is_raw:
             # RAW：方向/佳能 AF 框从容器 EXIF 照解；人脸雷达直接跑在内嵌预览上（与显示严格同源）
             orientation = extract_raw_orientation(file_path)
             self.current_af_boxes = extract_canon_af_points(file_path, orientation)
@@ -3866,6 +4915,14 @@ class SinglePhotoViewer(QWidget):
             draw_w = base_sz.width() * self.zoom_factor
             draw_h = base_sz.height() * self.zoom_factor
             nx, ny = self.current_target_norm
+            if self.crop_preview_active and self._committed_crop_rect is not None:
+                cr = self._committed_crop_rect
+                nx_c = (nx - cr.x()) / max(1e-4, cr.width())
+                ny_c = (ny - cr.y()) / max(1e-4, cr.height())
+                if 0.0 <= nx_c <= 1.0 and 0.0 <= ny_c <= 1.0:
+                    nx, ny = nx_c, ny_c
+                else:
+                    nx, ny = 0.5, 0.5
             self.pan_offset = QPointF((0.5 - nx) * draw_w, (0.5 - ny) * draw_h)
             self._clamp_pan_offset()
             self._sync_zoom_ui()
@@ -3987,8 +5044,13 @@ class SinglePhotoViewer(QWidget):
             return QRectF(0, 0, half, vh)
         return QRectF(half, 0, self.width() - half, vh)
 
+    def _get_display_pixmap(self) -> QPixmap:
+        if self.crop_preview_active and not self._crop_preview_pixmap.isNull() and not self.compare_mode:
+            return self._crop_preview_pixmap
+        return self.current_pixmap
+
     def _pane_pixmap(self, pane: int) -> QPixmap:
-        return self.compare_pixmap if (self.compare_mode and pane == 1) else self.current_pixmap
+        return self.compare_pixmap if (self.compare_mode and pane == 1) else self._get_display_pixmap()
 
     def _pane_index(self, pane: int) -> int:
         return self.compare_index if (self.compare_mode and pane == 1) else self.current_index
@@ -4114,6 +5176,7 @@ class SinglePhotoViewer(QWidget):
         if not self.compare_mode:
             if len(self.photo_list) < 2:
                 return
+            self._invalidate_crop_on_switch()
             self.compare_mode = True
             self.active_pane = 0
             self.compare_index = (self.current_index + 1) % len(self.photo_list)
@@ -4289,6 +5352,7 @@ class SinglePhotoViewer(QWidget):
         if self.compare_mode:
             self._toggle_compare()
             return
+        self._invalidate_crop_on_switch()
         self.sig_back_to_gallery.emit(self.current_index)
 
     def _toggle_filmstrip(self):
@@ -4325,6 +5389,8 @@ class SinglePhotoViewer(QWidget):
         else:
             self.minimap.setVisible(not self.compare_mode)
         self.update()
+
+    
 
     def _on_filmstrip_item_clicked(self, index: QModelIndex):
         self.setFocus()  # 确保点击底片后焦点立刻回到检视器
@@ -4405,10 +5471,11 @@ class SinglePhotoViewer(QWidget):
         self._clamp_pane_pan(0)
 
     def _get_base_scaled_size(self) -> QSizeF:
-        if self.current_pixmap.isNull():
+        disp_pm = self._get_display_pixmap()
+        if disp_pm.isNull():
             return QSizeF(0, 0)
         win_w, win_h = self.width(), self._view_height()
-        pix_w, pix_h = self.current_pixmap.width(), self.current_pixmap.height()
+        pix_w, pix_h = disp_pm.width(), disp_pm.height()
         scale = min(win_w / pix_w, win_h / pix_h)
         return QSizeF(pix_w * scale, pix_h * scale)
 
@@ -4417,11 +5484,16 @@ class SinglePhotoViewer(QWidget):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         painter.fillRect(self.rect(), QColor("#050507"))
 
+        if self._zoom_transition_cover:
+            # 放大进场动画期间只保留检视器底色，照片由顶层 PhotoZoomTransition 绘制
+            return
+
         if self.compare_mode:
             self._paint_compare(painter)
             return
 
-        if self.current_pixmap.isNull():
+        disp_pm = self._get_display_pixmap()
+        if disp_pm.isNull():
             painter.setPen(QColor("#71717a"))
             painter.drawText(self.rect(), Qt.AlignCenter, "无法解析原图数据")
             return
@@ -4435,7 +5507,7 @@ class SinglePhotoViewer(QWidget):
         draw_x = (win_w - draw_w) / 2.0 + self.pan_offset.x()
         draw_y = (win_h - draw_h) / 2.0 + self.pan_offset.y()
 
-        painter.drawPixmap(QRectF(draw_x, draw_y, draw_w, draw_h).toRect(), self.current_pixmap)
+        painter.drawPixmap(QRectF(draw_x, draw_y, draw_w, draw_h).toRect(), disp_pm)
 
         # 诺基亚构图辅助线 (若开启裁切模式，自动隐藏全局线，避免打架)
         if self.grid_mode > 0 and not self.crop_active:
@@ -4446,7 +5518,7 @@ class SinglePhotoViewer(QWidget):
         if self.crop_active:
             self._draw_interactive_crop(painter, QRectF(draw_x, draw_y, draw_w, draw_h))
 
-        if self.show_af_points and self.current_af_boxes:
+        if self.show_af_points and self.current_af_boxes and not self.crop_preview_active:
             painter.setRenderHint(QPainter.Antialiasing)
             for box_data in self.current_af_boxes:
                 norm_r = box_data["rect"]
@@ -4477,7 +5549,7 @@ class SinglePhotoViewer(QWidget):
         # 绘制人脸雷达目标指示框（遵循设置项开关，且彻底移除文字干扰）
         settings = QSettings("AnicropGeeks", "AnicropStudio")
         show_face_rect = settings.value("show_face_radar_rect", True, type=bool)
-        if show_face_rect and self.show_af_points and self.current_face_rect and not self.is_eye_zoom_mode:
+        if show_face_rect and self.show_af_points and self.current_face_rect and not self.is_eye_zoom_mode and not self.crop_preview_active:
             fr = self.current_face_rect
             fx = draw_x + fr.x() * draw_w
             fy = draw_y + fr.y() * draw_h
@@ -4578,7 +5650,7 @@ class SinglePhotoViewer(QWidget):
 
     def wheelEvent(self, event: QWheelEvent):
         # 1. 对比模式：自动将当前操作窗口对准鼠标悬停的图
-        if self.compare_mode:
+        if self.compare_mode and not self.is_aiming:
             hover_pane = 1 if self._pane_rect(1).contains(event.position()) else 0
             if hover_pane != self.active_pane:
                 self.active_pane = hover_pane
@@ -4588,14 +5660,18 @@ class SinglePhotoViewer(QWidget):
 
         # 【COD 可变倍率瞄准镜】：长按右键开镜状态下，滚轮直接增减狙击镜放大倍率！
         if self.is_aiming:
-            delta = event.angleDelta().y()
+            delta = event.angleDelta().y() or event.angleDelta().x()
             if delta != 0:
                 mult = 1.15 if delta > 0 else (1.0 / 1.15)
                 self.aim_zoom_factor = max(1.5, min(10.0, self.aim_zoom_factor * mult))
-                if self.compare_mode:
-                    self._zoom_compare_at_cursor(self.active_pane, event.position(), mult)
+                if self._aim_panned:
+                    anchor_pt = self._pane_rect(self.active_pane).center() if self.compare_mode else QPointF(self.width() / 2.0, self._view_height() / 2.0)
                 else:
-                    self._zoom_at_cursor(event.position(), mult)
+                    anchor_pt = self.aim_anchor_local
+                if self.compare_mode:
+                    self._zoom_compare_at_cursor(self.active_pane, anchor_pt, mult)
+                else:
+                    self._zoom_at_cursor(anchor_pt, mult)
             event.accept()
             return
 
@@ -4787,17 +5863,24 @@ class SinglePhotoViewer(QWidget):
                 "cmp_eye": self.compare_eye_zoom_mode
             }
             self.is_aiming = True
-            self._is_warping = False
-            self.aim_anchor_global = QCursor.pos()  # 锁定开镜全局物理锚点
-            self.last_mouse_pos = event.pos()       # 同步开镜起点，避免首次移动使用陈旧坐标
-            self.setCursor(Qt.BlankCursor)          # 1. 彻底隐藏鼠标光标！
+            self._aim_panned = False
+            self._aim_restore_global = QCursor.pos()
+            self.aim_anchor_local = QPointF(event.position())
+            self.aim_anchor_global = self.mapToGlobal(self.rect().center())
+            self.last_mouse_pos = event.pos()
+            self.setCursor(Qt.BlankCursor)
+            self.grabMouse()
+
+            # 立刻将隐形光标回弹到预览窗中心，保证四面八方都有最大自由跑道不撞边
+            self._is_warping = True
+            QCursor.setPos(self.aim_anchor_global)
 
             cur_z = self._pane_zoom(self.active_pane) if self.compare_mode else self.zoom_factor
             mult = self.aim_zoom_factor / max(0.01, cur_z)
             if self.compare_mode:
-                self._zoom_compare_at_cursor(self.active_pane, event.position(), mult)
+                self._zoom_compare_at_cursor(self.active_pane, self.aim_anchor_local, mult)
             else:
-                self._zoom_at_cursor(event.position(), mult)
+                self._zoom_at_cursor(self.aim_anchor_local, mult)
             event.accept()
             return
 
@@ -4962,43 +6045,89 @@ class SinglePhotoViewer(QWidget):
             elif handle == 'move': self.setCursor(Qt.SizeAllCursor)
             else: self.unsetCursor()
 
-        # 3. 拖拽漫游：支持左键普通拖拽 OR 右键开镜状态下的推拉漫游！
-        if self.is_dragging or self.is_aiming:
+        # 3. 右键开镜：纯 FPS 原始位移 + 中心回弹锁定，彻底无视屏幕边缘与窗口边界
+        if self.is_aiming:
+            if not (event.buttons() & Qt.RightButton):
+                self._exit_aim_mode(restore_view=True)
+                event.accept()
+                return
+
+            cur_global = QCursor.pos()
+            if self._is_warping:
+                if cur_global == self.aim_anchor_global:
+                    self._is_warping = False
+                    event.accept()
+                    return
+                self._is_warping = False
+
+            dx = cur_global.x() - self.aim_anchor_global.x()
+            dy = cur_global.y() - self.aim_anchor_global.y()
+            if dx != 0 or dy != 0:
+                self._aim_panned = True
+                self._route_pan_delta(QPointF(dx, dy))
+                self._is_warping = True
+                QCursor.setPos(self.aim_anchor_global)
+            event.accept()
+            return
+
+        # 4. 左键普通拖拽漫游
+        if self.is_dragging:
             delta = event.pos() - self.last_mouse_pos
             self.last_mouse_pos = event.pos()
             self._route_pan_delta(QPointF(delta.x(), delta.y()))
             event.accept()
             return
 
+    def _exit_aim_mode(self, restore_view: bool = True):
+        if not self.is_aiming:
+            return
+        self.is_aiming = False
+        self._is_warping = False
+        self._aim_panned = False
+        try:
+            self.releaseMouse()
+        except Exception:
+            pass
+        if not self._aim_restore_global.isNull():
+            QCursor.setPos(self._aim_restore_global)
+        self.unsetCursor()
+        if restore_view and self._pre_aim_state:
+            if self.compare_mode:
+                self.zoom_factor = self._pre_aim_state["zoom"]
+                self.pan_offset = self._pre_aim_state["pan"]
+                self.is_eye_zoom_mode = self._pre_aim_state["eye_mode"]
+                self.compare_zoom_factor = self._pre_aim_state["cmp_zoom"]
+                self.compare_pan_offset = self._pre_aim_state["cmp_pan"]
+                self.compare_eye_zoom_mode = self._pre_aim_state["cmp_eye"]
+                self._clamp_all_pans()
+            else:
+                self.zoom_factor = self._pre_aim_state["zoom"]
+                self.pan_offset = self._pre_aim_state["pan"]
+                self.is_eye_zoom_mode = self._pre_aim_state["eye_mode"]
+                self._clamp_pan_offset()
+            self._sync_zoom_ui()
+            self._sync_minimap()
+            self._sync_eye_zoom_ui()
+            self.update()
+
+    def focusOutEvent(self, event):
+        if self.is_aiming:
+            self._exit_aim_mode(restore_view=True)
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event):
+        if self.is_aiming:
+            self._exit_aim_mode(restore_view=True)
+        super().hideEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.LeftButton:
             self.is_dragging = False
-            self.crop_drag_mode = None
-
-
+            if self.crop_drag_mode is not None:
+                self.crop_drag_mode = None
+                self._save_crop_preferences()
         elif event.button() == Qt.RightButton and self.is_aiming:
-            self.is_aiming = False
-            self._is_warping = False
-            QCursor.setPos(self.aim_anchor_global)  # 2. 光标精准归位回最初点击的位置
-            self.unsetCursor()                      # 3. 恢复光标显示
-            if self._pre_aim_state:
-                if self.compare_mode:
-                    self.zoom_factor = self._pre_aim_state["zoom"]
-                    self.pan_offset = self._pre_aim_state["pan"]
-                    self.is_eye_zoom_mode = self._pre_aim_state["eye_mode"]
-                    self.compare_zoom_factor = self._pre_aim_state["cmp_zoom"]
-                    self.compare_pan_offset = self._pre_aim_state["cmp_pan"]
-                    self.compare_eye_zoom_mode = self._pre_aim_state["cmp_eye"]
-                    self._clamp_all_pans()
-                else:
-                    self.zoom_factor = self._pre_aim_state["zoom"]
-                    self.pan_offset = self._pre_aim_state["pan"]
-                    self.is_eye_zoom_mode = self._pre_aim_state["eye_mode"]
-                    self._clamp_pan_offset()
-                self._sync_zoom_ui()
-                self._sync_minimap()
-                self._sync_eye_zoom_ui()
-                self.update()
+            self._exit_aim_mode(restore_view=True)
             event.accept()
             return
 
@@ -5100,6 +6229,15 @@ class SinglePhotoViewer(QWidget):
         elif key == k_crop:
             self._toggle_crop_active()
             event.accept()
+        elif key in (Qt.Key_Return, Qt.Key_Enter) and not self.compare_mode:
+            if self.crop_active:
+                self._enter_crop_preview()
+                event.accept()
+                return
+            elif self._committed_crop_rect is not None and self._committed_crop_photo_path == self.get_active_path():
+                self._set_crop_preview_enabled(not self.crop_preview_active)
+                event.accept()
+                return
         elif key == k_lock_vp:
             self._toggle_lock_viewport()
             event.accept()
@@ -5108,9 +6246,7 @@ class SinglePhotoViewer(QWidget):
             event.accept()
         elif key == k_eye:
             if self.is_aiming:
-                self.is_aiming = False
-                self._is_warping = False
-                self.unsetCursor()
+                self._exit_aim_mode(restore_view=False)
                 self._apply_eye_zoom()
             else:
                 self._toggle_eye_zoom()
@@ -5118,13 +6254,19 @@ class SinglePhotoViewer(QWidget):
         elif key == k_af:
             self._toggle_af_points()
             event.accept()
+        elif key == Qt.Key_E and self.is_darkroom and not getattr(self, "is_trash_view_mode", False):
+            p = self.get_active_path()
+            if p:
+                self.sig_tag_popup_requested.emit(p)
+            event.accept()
         else:
             super().keyPressEvent(event)
 
     def _sync_minimap(self):
         if self.compare_mode:
             return
-        if self.current_pixmap.isNull():
+        disp_pm = self._get_display_pixmap()
+        if disp_pm.isNull():
             return
 
         base_sz = self._get_base_scaled_size()
@@ -5141,7 +6283,7 @@ class SinglePhotoViewer(QWidget):
         vh = min(1.0, win_h / draw_h)
 
         norm_rect = QRectF(vx0, vy0, vw, vh)
-        self.minimap.update_state(self.current_pixmap, norm_rect)
+        self.minimap.update_state(disp_pm, norm_rect)
 
     def _on_minimap_pan(self, norm_x: float, norm_y: float):
         base_sz = self._get_base_scaled_size()
@@ -5372,41 +6514,214 @@ class SinglePhotoViewer(QWidget):
 
         painter.restore() 
 
+    def _save_crop_preferences(self):
+        st = QSettings("AnicropGeeks", "AnicropStudio")
+        st.setValue("precrop_ratio_mode", self.crop_ratio_mode)
+        st.setValue("precrop_target_aspect", float(self.crop_target_aspect) if self.crop_target_aspect is not None else -1.0)
+        r = self.norm_crop_rect
+        st.setValue("precrop_norm_rect", [float(r.x()), float(r.y()), float(r.width()), float(r.height())])
+
+    def _load_crop_preferences(self):
+        st = QSettings("AnicropGeeks", "AnicropStudio")
+        saved_mode = str(st.value("precrop_ratio_mode", "4:5") or "4:5")
+        try:
+            saved_aspect = float(st.value("precrop_target_aspect", 4.0 / 5.0))
+        except (TypeError, ValueError):
+            saved_aspect = 4.0 / 5.0
+
+        aspect_map = {
+            "3:2": 3.0 / 2.0, "2:3": 2.0 / 3.0,
+            "4:5": 4.0 / 5.0, "3:4": 3.0 / 4.0,
+            "1:1": 1.0, "9:16": 9.0 / 16.0, "16:9": 16.0 / 9.0,
+            "free": None,
+        }
+        self.crop_ratio_mode = saved_mode
+        if saved_mode in aspect_map:
+            self.crop_target_aspect = aspect_map[saved_mode]
+        elif saved_aspect > 0.0:
+            self.crop_target_aspect = saved_aspect
+        else:
+            self.crop_target_aspect = None
+
+        raw_rect = st.value("precrop_norm_rect", None)
+        if isinstance(raw_rect, list) and len(raw_rect) == 4:
+            try:
+                rx, ry, rw, rh = (float(v) for v in raw_rect)
+                rw = max(0.03, min(1.0, rw))
+                rh = max(0.03, min(1.0, rh))
+                rx = max(0.0, min(1.0 - rw, rx))
+                ry = max(0.0, min(1.0 - rh, ry))
+                self.norm_crop_rect = QRectF(rx, ry, rw, rh)
+            except (TypeError, ValueError):
+                pass
+
+        self.combo_crop_ratio.blockSignals(True)
+        idx = self.combo_crop_ratio.findData(saved_mode)
+        if idx >= 0:
+            self.combo_crop_ratio.setCurrentIndex(idx)
+        else:
+            c_idx = self.combo_crop_ratio.findData("custom")
+            if c_idx >= 0:
+                self.combo_crop_ratio.setCurrentIndex(c_idx)
+        self.combo_crop_ratio.blockSignals(False)
+
+    def _fit_remembered_crop_to_current_image(self):
+        """保留记忆的框中心与大小；若照片横竖方向切换导致比例偏差，围绕原中心贴合目标比例"""
+        if self.crop_target_aspect is None or self.current_pixmap.isNull():
+            return
+        pw = float(self.current_pixmap.width())
+        ph = float(self.current_pixmap.height())
+        if pw <= 0 or ph <= 0:
+            return
+        img_aspect = pw / ph
+        cur_pix_aspect = (self.norm_crop_rect.width() * pw) / max(1e-4, self.norm_crop_rect.height() * ph)
+        if abs(cur_pix_aspect - self.crop_target_aspect) / max(1e-4, self.crop_target_aspect) <= 0.025:
+            return
+
+        r = self.norm_crop_rect
+        cx = r.x() + r.width() / 2.0
+        cy = r.y() + r.height() / 2.0
+        target_area = r.width() * r.height()
+        nh = min(1.0, max(0.08, math.sqrt(target_area * img_aspect / self.crop_target_aspect)))
+        nw = nh * self.crop_target_aspect / img_aspect
+        if nw > 1.0:
+            nw = 1.0
+            nh = nw * img_aspect / self.crop_target_aspect
+        nx = max(0.0, min(1.0 - nw, cx - nw / 2.0))
+        ny = max(0.0, min(1.0 - nh, cy - nh / 2.0))
+        self.norm_crop_rect = QRectF(nx, ny, nw, nh)
+
+    def _refresh_crop_buttons_style(self):
+        if self.crop_active:
+            self.btn_crop_toggle.setStyleSheet("QPushButton { background-color: #0c4a6e; border: 1px solid #0284c7; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #38bdf8; }")
+        else:
+            self.btn_crop_toggle.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid transparent; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #d4d4d8; } QPushButton:hover { background-color: #27272e; color: #38bdf8; }")
+
+        has_committed = (
+            self._committed_crop_rect is not None
+            and self._committed_crop_photo_path == self.get_active_path()
+            and not self.compare_mode
+        )
+        self.btn_crop_preview.setVisible(has_committed)
+        if has_committed:
+            if self.crop_preview_active:
+                self.btn_crop_preview.setText("✂️ 裁切预览中")
+                self.btn_crop_preview.setStyleSheet("QPushButton { background-color: #143521; border: 1px solid #16a34a; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #4ade80; } QPushButton:hover { background-color: #15803d; color: #ffffff; }")
+            else:
+                self.btn_crop_preview.setText("✂️ 查看裁切")
+                self.btn_crop_preview.setStyleSheet("QPushButton { background-color: #18181c; border: 1px solid #3f3f46; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #a1a1aa; } QPushButton:hover { border-color: #4ade80; color: #4ade80; }")
+
+    def _build_crop_preview_pixmap(self) -> QPixmap:
+        if self.current_pixmap.isNull() or self._committed_crop_rect is None:
+            return QPixmap()
+        w, h = self.current_pixmap.width(), self.current_pixmap.height()
+        r = self._committed_crop_rect
+        cx = max(0, min(w - 1, int(round(r.x() * w))))
+        cy = max(0, min(h - 1, int(round(r.y() * h))))
+        cw = max(1, min(w - cx, int(round(r.width() * w))))
+        ch = max(1, min(h - cy, int(round(r.height() * h))))
+        return self.current_pixmap.copy(cx, cy, cw, ch)
+
+    def _enter_crop_preview(self):
+        if self.current_pixmap.isNull() or self.compare_mode:
+            return
+        self._save_crop_preferences()
+        self._committed_crop_rect = QRectF(self.norm_crop_rect)
+        self._committed_crop_photo_path = self.get_active_path()
+        self._crop_preview_pixmap = self._build_crop_preview_pixmap()
+
+        self.crop_active = False
+        self.combo_crop_ratio.setVisible(False)
+        self.lbl_crop_live_ratio.setVisible(False)
+        self.unsetCursor()
+        self._set_crop_preview_enabled(True)
+
+    def _set_crop_preview_enabled(self, enabled: bool):
+        if enabled and (self._committed_crop_rect is None or self._committed_crop_photo_path != self.get_active_path()):
+            return
+        if enabled and self._crop_preview_pixmap.isNull():
+            self._crop_preview_pixmap = self._build_crop_preview_pixmap()
+        self.crop_preview_active = bool(enabled)
+        if enabled:
+            self.crop_active = False
+            self.combo_crop_ratio.setVisible(False)
+            self.lbl_crop_live_ratio.setVisible(False)
+            self.unsetCursor()
+        self.is_eye_zoom_mode = False
+        self.zoom_factor = 1.0
+        self.pan_offset = QPointF(0, 0)
+        self._clamp_pan_offset()
+        self._sync_zoom_ui()
+        self._sync_minimap()
+        self._sync_eye_zoom_ui()
+        self._refresh_crop_buttons_style()
+        self.update()
+
+    def _on_crop_preview_btn_clicked(self):
+        if self._committed_crop_rect is None or self._committed_crop_photo_path != self.get_active_path():
+            self._invalidate_crop_on_switch()
+            return
+        self._set_crop_preview_enabled(not self.crop_preview_active)
+
+    def _invalidate_crop_on_switch(self):
+        changed = (
+            self.crop_active
+            or self.crop_preview_active
+            or self._committed_crop_rect is not None
+        )
+        self.crop_active = False
+        self.crop_preview_active = False
+        self._committed_crop_rect = None
+        self._committed_crop_photo_path = ""
+        self._crop_preview_pixmap = QPixmap()
+        self.crop_drag_mode = None
+        if hasattr(self, "combo_crop_ratio"):
+            self.combo_crop_ratio.setVisible(False)
+        if hasattr(self, "lbl_crop_live_ratio"):
+            self.lbl_crop_live_ratio.setVisible(False)
+        if hasattr(self, "btn_crop_toggle"):
+            self._refresh_crop_buttons_style()
+        if changed:
+            self.unsetCursor()
+            self.update()
+
+    def get_active_crop_info(self) -> tuple[str, QRectF] | None:
+        if self.compare_mode:
+            return None
+        cur_p = self.get_active_path()
+        if not cur_p:
+            return None
+        if self.crop_active:
+            return cur_p, QRectF(self.norm_crop_rect)
+        if self.crop_preview_active and self._committed_crop_rect is not None and self._committed_crop_photo_path == cur_p:
+            return cur_p, QRectF(self._committed_crop_rect)
+        return None
+
+    def get_active_crop_label(self) -> str:
+        return self._get_live_crop_aspect_text()
+
     def _get_live_crop_aspect_text(self) -> str:
         """
         获取当前裁切框纯整数最简约分比例文本 (图内铭牌与右上角无延迟同步双显)
-        基于连分数 Farey 序列最佳有理数逼近:
-        - 自动过滤 1 像素物理抖动
-        - 瞬间收敛为纯整数最简约分比 (如 4:3, 16:9, 7:5, 5:4, 1:1)
-        - 彻底消灭任何浮点小数点！
         """
         from fractions import Fraction
 
-        base_sz = self._get_base_scaled_size()
-        draw_w = base_sz.width() * self.zoom_factor
-        draw_h = base_sz.height() * self.zoom_factor
-        if draw_w <= 0 or draw_h <= 0 or self.norm_crop_rect.height() <= 0:
-            return self.crop_ratio_mode.upper()
-
-        pw = self.norm_crop_rect.width() * draw_w
-        ph = self.norm_crop_rect.height() * draw_h
-        if pw <= 0 or ph <= 0:
-            return "1:1"
-
-        # 1. 固定锁定比例模式：直接展示锁定标准比例 (如 4:5, 3:4, 16:9 等)
         if self.crop_target_aspect is not None and self.crop_ratio_mode != "free":
-            if self.crop_ratio_mode in ("4:5", "3:4", "1:1", "9:16", "16:9"):
+            if self.crop_ratio_mode in ("3:2", "2:3", "4:5", "3:4", "1:1", "9:16", "16:9"):
                 return self.crop_ratio_mode
-            # 自定义输入的数值 (如 2.35 或 21:9)，连分数自动求最简整数比
             frac_fixed = Fraction(self.crop_target_aspect).limit_denominator(32)
             return f"{frac_fixed.numerator}:{frac_fixed.denominator}"
 
-        # 2. 自由拉伸模式：连分数有理数智能约分，抗抖动自动归纳最简整数比
-        current_val = pw / ph
-        frac_live = Fraction(current_val).limit_denominator(28)
-        num, den = frac_live.numerator, frac_live.denominator
+        if self.current_pixmap.isNull() or self.norm_crop_rect.height() <= 0:
+            return self.crop_ratio_mode.upper()
 
-        return f"自由 {num}:{den}"
+        pw = self.norm_crop_rect.width() * self.current_pixmap.width()
+        ph = self.norm_crop_rect.height() * self.current_pixmap.height()
+        if pw <= 0 or ph <= 0:
+            return "1:1"
+
+        frac_live = Fraction(pw / ph).limit_denominator(28)
+        return f"自由 {frac_live.numerator}:{frac_live.denominator}"
 
     def _sync_crop_ui_display(self):
         """同步刷新右上角实时比例徽标"""
@@ -5418,16 +6733,26 @@ class SinglePhotoViewer(QWidget):
             self.lbl_crop_live_ratio.setVisible(False)
 
     def _toggle_crop_active(self):
-        """开启或退出预裁剪工作台模式"""
-        self.crop_active = not self.crop_active
-        self.combo_crop_ratio.setVisible(self.crop_active)
-        self.lbl_crop_live_ratio.setVisible(self.crop_active)
-        if self.crop_active:
-            self.btn_crop_toggle.setStyleSheet("QPushButton { background-color: #0c4a6e; border: 1px solid #0284c7; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #38bdf8; }")
-            self._apply_crop_aspect_constraint()
+        """开启或退出预裁剪工作台模式（保留记忆的位置与模式，不无脑重置）"""
+        if self.crop_preview_active:
+            self.crop_preview_active = False
+            self.zoom_factor = 1.0
+            self.pan_offset = QPointF(0, 0)
+            self._clamp_pan_offset()
+            self._sync_zoom_ui()
+            self._sync_minimap()
+            self.crop_active = True
         else:
-            self.btn_crop_toggle.setStyleSheet("QPushButton { background-color: transparent; border: 1px solid transparent; border-radius: 2px; font-weight: 600; font-size: 11px; min-height: 20px; max-height: 20px; padding: 0 8px; color: #d4d4d8; } QPushButton:hover { background-color: #27272e; color: #38bdf8; }")
+            self.crop_active = not self.crop_active
+
+        if self.crop_active:
+            self._load_crop_preferences()
+            self._fit_remembered_crop_to_current_image()
+        else:
             self.unsetCursor()
+
+        self.combo_crop_ratio.setVisible(self.crop_active)
+        self._refresh_crop_buttons_style()
         self._sync_crop_ui_display()
         self.update()
 
@@ -5450,17 +6775,22 @@ class SinglePhotoViewer(QWidget):
                     self.crop_ratio_mode = "free"
             else:
                 self.combo_crop_ratio.blockSignals(True)
-                self.combo_crop_ratio.setCurrentIndex(0)
+                old_idx = self.combo_crop_ratio.findData(self.crop_ratio_mode)
+                self.combo_crop_ratio.setCurrentIndex(old_idx if old_idx >= 0 else 0)
                 self.combo_crop_ratio.blockSignals(False)
-                mode = "4:5"
-                self.crop_ratio_mode = mode
-                self.crop_target_aspect = 4.0 / 5.0
+                return
         else:
             self.crop_ratio_mode = mode
-            aspect_map = {"4:5": 4.0/5.0, "3:4": 3.0/4.0, "1:1": 1.0, "9:16": 9.0/16.0, "16:9": 16.0/9.0, "free": None}
+            aspect_map = {
+                "3:2": 3.0 / 2.0, "2:3": 2.0 / 3.0,
+                "4:5": 4.0 / 5.0, "3:4": 3.0 / 4.0,
+                "1:1": 1.0, "9:16": 9.0 / 16.0, "16:9": 16.0 / 9.0,
+                "free": None,
+            }
             self.crop_target_aspect = aspect_map.get(mode, None)
 
         self._apply_crop_aspect_constraint()
+        self._save_crop_preferences()
         self._sync_crop_ui_display()
         self.update()
 
@@ -5685,14 +7015,31 @@ class DarkroomExportWorker(QThread):
                         raw_index[stem.lower()] = f_path
                         raw_index[self.normalize_stem(stem)] = f_path
 
+        warn_enabled, max_size_mb = get_export_size_warn_prefs()
+        max_bytes_warn = max(1, int(max_size_mb * 1024 * 1024))
+        oversized_map = {}
+
+        def _check_size_warn(out_path: Path):
+            if not warn_enabled:
+                return
+            try:
+                sz_b = out_path.stat().st_size
+                if sz_b > max_bytes_warn:
+                    oversized_map[out_path.name] = sz_b / (1024.0 * 1024.0)
+            except OSError:
+                pass
+
         def _deliver_jpg(src: Path, dst_dir: Path, cur: int, total: int, tag: str) -> bool:
-            # 1. 核心判断：如果有现成同名/同编号的原厂直出 JPG，直接复制！0ms 解码，100% 原始 EXIF
+            # 1. 有现成同名/同编号的原厂直出 JPG，原样拷贝，超限时只记入提醒列表
             companion_jpg = _find_companion_jpg(src)
             if companion_jpg and companion_jpg.exists():
                 out_name = src.stem + ".jpg"
-                self.sig_progress.emit(cur, total, f"{tag} (直接复用原厂直出 JPG): {out_name}")
-                shutil.copy2(companion_jpg, dst_dir / out_name)
-                return True
+                out_path = dst_dir / out_name
+                self.sig_progress.emit(cur, total, f"{tag} (复用直出 JPG): {out_name}")
+                ok = deliver_jpg_file(companion_jpg, out_path, meta_src=str(companion_jpg))
+                if ok:
+                    _check_size_warn(out_path)
+                return ok
 
             raw_target_path = None
             img = None
@@ -5704,7 +7051,6 @@ class DarkroomExportWorker(QThread):
                     self.sig_progress.emit(cur, total, f"跳过 RAW (无内嵌预览): {src.name}")
                     return False
             else:
-                # 针对 JPG 也要做一次分辨率哨兵检测 (防之前误把 1080P 小样图选入暗房)
                 reader = QImageReader(str(src))
                 reader.setAutoTransform(True)
                 sz = reader.size()
@@ -5714,12 +7060,10 @@ class DarkroomExportWorker(QThread):
                         raw_target_path = raw_index[key]
                         img = reader.read()
 
-            # ---------------- 核心：分辨率深度分析 & 满血 RAW 强制逆向重解 ----------------
             if raw_target_path is not None and is_rawpy_available():
                 if img is None or img.isNull():
                     img = load_photo_qimage(str(raw_target_path))
 
-                # 索尼老机器 (A6000/A6500/A7M2/A7M3/ZV-E10 等) 内嵌只有 1080P (长边 <= 2048)
                 is_low_res = is_low_res_raw_preview(img) or (max(img.width(), img.height()) <= 2048)
                 if is_low_res or is_raw_decode_enabled():
                     self.sig_progress.emit(
@@ -5730,21 +7074,23 @@ class DarkroomExportWorker(QThread):
                     if not fused.isNull() and (fused.width() > img.width() or fused.height() > img.height()):
                         img = fused
 
-            # 若通过 RAW 反马赛克融合生成了满血图，保存为 95 质量 JPG
             if img is not None and not img.isNull():
                 out = dst_dir / (src.stem + ".jpg")
                 try:
-                    if not save_qimage_with_exif(img, str(out), str(raw_target_path or src), quality=95):
+                    if not save_qimage_with_zipped(img, str(out), str(raw_target_path or src)):
                         return False
                 except Exception:
                     return False
+                _check_size_warn(out)
                 self.sig_progress.emit(cur, total, f"{tag} (满血导出成功 {img.width()}x{img.height()}): {out.name}")
                 return True
 
-            # 正常高分辨率照片 (如相机原生 24MP 直出 JPG) 直接无损快速拷贝
+            out_path = dst_dir / src.name
             self.sig_progress.emit(cur, total, f"{tag}: {src.name}")
-            shutil.copy2(src, dst_dir / src.name)
-            return True
+            ok = deliver_jpg_file(src, out_path, meta_src=str(src))
+            if ok:
+                _check_size_warn(out_path)
+            return ok
 
         if enable_all and jpg_dir:
             for p_str in self.all_photos:
@@ -5856,7 +7202,10 @@ class DarkroomExportWorker(QThread):
             "smb_count": smb_copied_count,
             "orphan_count": orphan_count,
             "skipped_jpg": skipped_jpg_all + skipped_jpg2,
-            "elapsed": elapsed
+            "elapsed": elapsed,
+            "warn_enabled": warn_enabled,
+            "max_size_mb": max_size_mb,
+            "oversized_files": sorted(oversized_map.items(), key=lambda x: -x[1]),
         })
 
 # ==============================================================================
@@ -5908,6 +7257,14 @@ class ExportSuccessDialog(QDialog):
         if self.res.get("skipped_jpg", 0) > 0:
             lines.append(f"• 跳过无预览 RAW: {self.res['skipped_jpg']} 张")
         lines.append(f"• 总耗时: {self.res['elapsed']:.2f} 秒")
+        if self.res.get("warn_enabled") and self.res.get("oversized_files"):
+            ov_list = self.res["oversized_files"]
+            max_mb = float(self.res.get("max_size_mb", 30.0))
+            preview = "、".join(f"{name} ({mb:.1f} MB)" for name, mb in ov_list[:5])
+            if len(ov_list) > 5:
+                preview += f" 等共 {len(ov_list)} 张"
+            lines.append(f"• ⚠️ 体积超限提醒 (>{max_mb:.1f} MB): {preview}")
+            lines.append("  如需压缩或转格式，请前往「设置 → 🔄 照片转换」处理")
 
         lbl_summary = QLabel("\n".join(lines))
         lbl_summary.setStyleSheet("background-color: #18181e; border: 1px solid #27272f; border-radius: 6px; padding: 12px; font-family: Consolas, 'Segoe UI', monospace; line-height: 1.5;")
@@ -5957,6 +7314,42 @@ class ExportSuccessDialog(QDialog):
                 QDesktopServices.openUrl(QUrl.fromLocalFile(d))
 
 
+def resolve_export_pattern_path(pattern: str, coser_name: str) -> Path:
+    """
+    将带有通配符的路径模板展开为安全的 Path 相对路径对象：
+    支持: {coser_name}, {coser}, {name}, {date}, {year}, {month}, {day}
+    自动清洗 Windows 非法字符，但安全保留 / 和 \ 用于生成多级嵌套文件夹。
+    """
+    now = datetime.now()
+    safe_name = coser_name.strip() or "Unnamed"
+    # 清洗角色名中的 Windows 非法字符: \ / : * ? " < > |
+    for ch in r'\/:*?"<>|':
+        safe_name = safe_name.replace(ch, "_")
+
+    rendered = pattern.strip() or "{coser_name}"
+    rendered = (
+        rendered.replace("{coser_name}", safe_name)
+                .replace("{coser}", safe_name)
+                .replace("{name}", safe_name)
+                .replace("{date}", now.strftime("%Y.%m.%d"))
+                .replace("{year}", now.strftime("%Y"))
+                .replace("{month}", now.strftime("%m"))
+                .replace("{day}", now.strftime("%d"))
+    )
+
+    # 规范化路径分隔符，按段清洗每一层的非法字符
+    parts = []
+    for seg in re.split(r'[\\/]+', rendered):
+        seg = seg.strip()
+        if not seg or seg in ('.', '..'):
+            continue
+        for ch in r':*?"<>|':
+            seg = seg.replace(ch, "_")
+        parts.append(seg)
+
+    return Path(*parts) if parts else Path(safe_name)
+
+
 # ==============================================================================
 # 暗房一键导出配置对话框 (自动建目录 + 根目录二合一 + 移动端修图分流)
 # ==============================================================================
@@ -5986,12 +7379,92 @@ class ExportDialog(QDialog):
         layout.setSpacing(12)
         layout.setContentsMargins(18, 18, 18, 18)
 
-        # 1. 角色名（流萤等二次元角色）
-        layout.addWidget(QLabel("🏷️ 1. 角色文件夹名（或者coser老师的cv）:"))
+        # 1. 角色名与通配符路径模板（通配符默认隐藏，左下角开启高级模式后显示）
+        h_name_row = QHBoxLayout()
+        v_name = QVBoxLayout()
+        self.lbl_task_name_title = QLabel("🏷️ 1. 角色文件夹名（或者coser老师的cv）:")
+        v_name.addWidget(self.lbl_task_name_title)
         self.edit_task_name = QLineEdit()
         self.edit_task_name.setPlaceholderText("例如: 流萤")
         self.edit_task_name.textChanged.connect(self._update_preview)
-        layout.addWidget(self.edit_task_name)
+        v_name.addWidget(self.edit_task_name)
+        h_name_row.addLayout(v_name, stretch=1)
+
+        self.tpl_container = QWidget()
+        v_tpl = QVBoxLayout(self.tpl_container)
+        v_tpl.setContentsMargins(0, 0, 0, 0)
+        h_tpl_head = QHBoxLayout()
+        h_tpl_head.setSpacing(4)
+        h_tpl_head.addWidget(QLabel("📁 路径结构模板 (支持 / 嵌套):"))
+
+        lbl_help_dlg = QLabel("?")
+        lbl_help_dlg.setFixedSize(15, 15)
+        lbl_help_dlg.setAlignment(Qt.AlignCenter)
+        lbl_help_dlg.setCursor(Qt.PointingHandCursor)
+        lbl_help_dlg.setStyleSheet("""
+            QLabel {
+                color: #71717a;
+                border: 1px solid #71717a;
+                border-radius: 7px;
+                font-family: 'Segoe UI', Arial, sans-serif;
+                font-size: 10px;
+                font-weight: bold;
+                background-color: transparent;
+            }
+            QLabel:hover {
+                color: #38bdf8;
+                border-color: #38bdf8;
+                background-color: rgba(56, 189, 248, 25);
+            }
+        """)
+
+        def _on_dlg_help_press(event):
+            if event.button() == Qt.LeftButton:
+                event.accept()
+                return
+            QLabel.mousePressEvent(lbl_help_dlg, event)
+
+        def _on_dlg_help_release(event):
+            if event.button() == Qt.LeftButton:
+                from PySide6.QtWidgets import QToolTip
+                event.accept()
+                def _pop_tip():
+                    pt = lbl_help_dlg.mapToGlobal(QPoint(lbl_help_dlg.width() // 2, lbl_help_dlg.height() + 4))
+                    QToolTip.showText(pt, lbl_help_dlg.toolTip(), lbl_help_dlg, QRect(), 15000)
+                QTimer.singleShot(0, _pop_tip)
+                return
+            QLabel.mouseReleaseEvent(lbl_help_dlg, event)
+
+        lbl_help_dlg.mousePressEvent = _on_dlg_help_press
+        lbl_help_dlg.mouseReleaseEvent = _on_dlg_help_release
+        lbl_help_dlg.setToolTip(
+            "💡 导出子路径通配符常见示例：\n\n"
+            "• 默认独立角色目录：\n"
+            "  {coser_name}  ➔  流萤\n\n"
+            "• 按当天日期分层建夹：\n"
+            "  {date}/{coser_name}  ➔  2026.12.30/流萤\n\n"
+            "• 角色名拼接日期后缀：\n"
+            "  {coser_name}_{date}  ➔  流萤_2026.12.30\n\n"
+            "• 年份与月份分层归档：\n"
+            "  {year}/{month}/{coser_name}  ➔  2026/12/流萤\n\n"
+            "支持的通配符变量：\n"
+            "• {coser_name} 或 {name}：输入的角色名 / Coser 名称\n"
+            "• {date}：完整年月日 (YYYY.MM.DD)\n"
+            "• {year}、{month}、{day}：单独的年、月、日\n\n"
+            "注：模板中使用 / 或 \\ 会自动为你创建多层嵌套子文件夹。"
+        )
+        h_tpl_head.addWidget(lbl_help_dlg)
+        h_tpl_head.addStretch()
+        v_tpl.addLayout(h_tpl_head)
+
+        saved_tpl = str(self.st.value("export_path_template", "{coser_name}")) or "{coser_name}"
+        self.edit_template = QLineEdit(saved_tpl)
+        self.edit_template.setPlaceholderText("如: {coser_name} 或 {date}/{coser_name}")
+        self.edit_template.textChanged.connect(self._update_preview)
+        v_tpl.addWidget(self.edit_template)
+        self.tpl_container.setVisible(False)
+        h_name_row.addWidget(self.tpl_container, stretch=1)
+        layout.addLayout(h_name_row)
 
         # 2. 本地工作根目录 (2和3完美二合一：既是 RAW 源，也是导出分类根目录)
         layout.addWidget(QLabel("📁 2. 本地工作根目录 (既包含全量 RAW 素材，也在此自动生成角色文件夹):"))
@@ -6042,6 +7515,16 @@ class ExportDialog(QDialog):
         layout.addStretch()
 
         btns = QHBoxLayout()
+        self.btn_adv_mode = QPushButton("⚙️ 高级模式")
+        self.btn_adv_mode.setCheckable(True)
+        self.btn_adv_mode.setChecked(False)
+        self.btn_adv_mode.setStyleSheet(
+            "QPushButton { background-color: transparent; border: 1px solid #3f3f46; color: #a1a1aa; padding: 6px 12px; }"
+            "QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }"
+            "QPushButton:checked { background-color: #0c4a6e; border-color: #38bdf8; color: #38bdf8; }"
+        )
+        self.btn_adv_mode.toggled.connect(self._on_advanced_mode_toggled)
+        btns.addWidget(self.btn_adv_mode)
         btns.addStretch()
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
@@ -6055,6 +7538,13 @@ class ExportDialog(QDialog):
 
         self._on_remote_toggled(self.cb_enable_remote.isChecked())
         self._update_preview()
+
+    def _on_advanced_mode_toggled(self, checked: bool):
+        self.tpl_container.setVisible(checked)
+        if checked:
+            self.lbl_task_name_title.setText("🏷️ 1. 角色名 / Coser名称 ({coser_name}):")
+        else:
+            self.lbl_task_name_title.setText("🏷️ 1. 角色文件夹名（或者coser老师的cv）:")
 
     def _browse_work_root(self):
         d = QFileDialog.getExistingDirectory(self, "选择本地工作根目录", self.edit_work_root.text() or "")
@@ -6071,11 +7561,16 @@ class ExportDialog(QDialog):
         self.btn_b_remote.setEnabled(checked)
         self._update_preview()
 
+    def _get_resolved_subpath(self) -> Path:
+        task = self.edit_task_name.text().strip() or "Unnamed"
+        tpl = self.edit_template.text().strip() or "{coser_name}"
+        return resolve_export_pattern_path(tpl, task)
+
     def _update_preview(self):
-        task = self.edit_task_name.text().strip() or "[角色名称]"
+        sub_rel = self._get_resolved_subpath()
         work_root = self.edit_work_root.text().strip()
         if work_root:
-            p_local = Path(work_root) / task
+            p_local = Path(work_root) / sub_rel
             self.lbl_preview_local.setText(f"👉 本地将自动创建: {p_local}")
             self.lbl_preview_local.setStyleSheet("color: #38bdf8; font-size: 11px; font-family: Consolas, monospace;")
         else:
@@ -6085,7 +7580,7 @@ class ExportDialog(QDialog):
         if self.cb_enable_remote.isChecked():
             remote_root = self.edit_remote_path.text().strip()
             if remote_root:
-                p_remote = Path(remote_root) / task
+                p_remote = Path(remote_root) / sub_rel
                 self.lbl_preview_remote.setText(f"👉 移动端将同步创建: {p_remote}")
                 self.lbl_preview_remote.setStyleSheet("color: #4ade80; font-size: 11px; font-family: Consolas, monospace;")
             else:
@@ -6100,7 +7595,7 @@ class ExportDialog(QDialog):
         work_root = self.edit_work_root.text().strip()
 
         if not task:
-            QMessageBox.warning(self, "名称缺失", "请输入角色文件夹名！")
+            QMessageBox.warning(self, "名称缺失", "请输入角色名或 Coser 名称！")
             return
         if not work_root or not Path(work_root).exists():
             QMessageBox.warning(self, "目录无效", "请指定有效的工作根目录！")
@@ -6112,16 +7607,19 @@ class ExportDialog(QDialog):
                 QMessageBox.warning(self, "目录无效", "启用了移动端同步，但移动端修图目录不存在！")
                 return
 
+        sub_rel = self._get_resolved_subpath()
+
         # 持久化记忆
         self.st.setValue("last_work_root_dir", work_root)
         self.st.setValue("export_enable_remote", self.cb_enable_remote.isChecked())
+        self.st.setValue("export_path_template", self.edit_template.text().strip() or "{coser_name}")
         if self.cb_enable_remote.isChecked():
             self.st.setValue("export_remote_path", self.edit_remote_path.text().strip())
 
-        # 核心：dest_dir 与 raw_src_dir 逻辑闭环
-        self.final_dest_dir = Path(work_root) / task
+        # 核心：根据通配符展开的多级相对路径构建输出
+        self.final_dest_dir = Path(work_root) / sub_rel
         self.final_raw_src_dir = Path(work_root)
-        self.final_smb_dest_dir = (Path(self.edit_remote_path.text().strip()) / task) if self.cb_enable_remote.isChecked() else None
+        self.final_smb_dest_dir = (Path(self.edit_remote_path.text().strip()) / sub_rel) if self.cb_enable_remote.isChecked() else None
         self.accept()
 
 # ==============================================================================
@@ -6161,6 +7659,7 @@ class AlbumPageWidget(QWidget):
         self._load_gen_id = 0
         self._queued_thumb_paths = set()
         self._folder_cover_cache = {}
+        self._boot_full_load_done = False
         self._thumb_pool = QThreadPool(self)
         self._thumb_pool.setMaxThreadCount(min(6, os.cpu_count() or 4))
         self._upgrade_pool = QThreadPool(self)
@@ -6168,6 +7667,10 @@ class AlbumPageWidget(QWidget):
 
         self.nav_history = []
         self.nav_index = -1
+
+        # 缩略图 ↔ 全图共享元素过渡：记录当前是否由网格双击进入，以及复用的顶层动画遮罩
+        self._viewer_opened_from_thumbnail = False
+        self._photo_zoom_transition = None
 
         self._init_ui()
         self._load_initial_default_path()
@@ -6576,6 +8079,7 @@ class AlbumPageWidget(QWidget):
         # 单张大图检视器
         self.photo_viewer = SinglePhotoViewer(self, is_darkroom=False)
         self.photo_viewer.sig_back_to_gallery.connect(self._on_viewer_back)
+        self.photo_viewer.sig_async_photo_ready.connect(self._on_album_async_photo_ready)
         self.photo_viewer.sig_toggle_cinema_fullscreen.connect(self.sig_toggle_cinema_fullscreen)
         self.photo_viewer.sig_toggle_mark_requested.connect(self._on_viewer_toggle_select)
         self.photo_viewer.sig_photo_changed.connect(self.sig_selection_changed)
@@ -6602,6 +8106,7 @@ class AlbumPageWidget(QWidget):
         tool_capsule_l.addWidget(self.photo_viewer.btn_compare_sync)
         tool_capsule_l.addWidget(self.photo_viewer.btn_grid_toggle)
         tool_capsule_l.addWidget(self.photo_viewer.btn_crop_toggle)
+        tool_capsule_l.addWidget(self.photo_viewer.btn_crop_preview)
         tool_capsule_l.addWidget(self.photo_viewer.combo_crop_ratio)
         tool_capsule_l.addWidget(self.photo_viewer.lbl_crop_live_ratio)
         tool_capsule_l.addWidget(self.photo_viewer.lbl_target_badge)
@@ -6707,6 +8212,8 @@ class AlbumPageWidget(QWidget):
         idx = full_list.index(matched_path)
         is_checked = matched_path in self.gallery.delegate.selected_set
 
+        # 外部直接打开并非从可见缩略图双击进入，不播放缩略图→全图过渡
+        self._viewer_opened_from_thumbnail = False
         self.row1_widget.setVisible(False)
         self.row2_gallery_box.setVisible(False)
         self.row2_viewer_box.setVisible(True)
@@ -6964,10 +8471,19 @@ class AlbumPageWidget(QWidget):
             self.edit_search.clear()
             self.edit_search.blockSignals(False)
 
-        # 命中星级缓存：直接填入 self.ratings，不用重新扫原图文件头
-        all_found = found_jpgs + found_raws
+        _invalidate_dir_companion_cache(p)
+
+        # 命中星级缓存：仅检查当前格式模式真正需要的文件，纯 JPG 模式下零触碰 RAW
+        fmt_mode = self.combo_format.currentData() if hasattr(self, "combo_format") else "jpg"
+        if fmt_mode == "jpg":
+            check_found = found_jpgs
+        elif fmt_mode == "raw":
+            check_found = found_raws
+        else:
+            check_found = found_jpgs + found_raws
+
         valid_meta_paths = set()
-        for fp in all_found:
+        for fp in check_found:
             try:
                 mt = os.path.getmtime(fp)
             except OSError:
@@ -7014,6 +8530,7 @@ class AlbumPageWidget(QWidget):
             if not uncached_dirs:
                 self.btn_open.setEnabled(True)
                 self.page_stack.setCurrentIndex(0)
+                self._select_first_item()
                 self.gallery.viewport().update()
                 return
             self.warmup_total = len(uncached_dirs)
@@ -7050,7 +8567,7 @@ class AlbumPageWidget(QWidget):
                 c_task.signals.loaded.connect(self._on_single_thumb_cached)
                 c_task.signals.task_done.connect(self._release_live_task)
                 self._thumb_pool.start(c_task)
-        # 统计已有多少张图命中 .cache：超过一半已缓存就直接展示画廊后台秒贴，不再卡进度条
+        # 统计已有多少张图命中 .cache：只有 100% 全部命中才跳过进度条；每次开机首次加载强制走进度条全量拉齐
         cached_hits = 0
         for fp in warmup_list:
             try:
@@ -7060,12 +8577,16 @@ class AlbumPageWidget(QWidget):
                     cached_hits += 1
             except OSError:
                 pass
-        has_warm_cache = cached_hits > 0 and cached_hits >= (len(warmup_list) // 2)
+
+        force_full_boot_load = not getattr(self, "_boot_full_load_done", False)
+        if force_full_boot_load:
+            self._boot_full_load_done = True
+        has_warm_cache = (not force_full_boot_load) and (cached_hits == len(warmup_list))
 
         self.warmup_total = len(warmup_list)
         self.warmup_finished_count = 0
         self._warmup_done_fired = False
-        _crashlog(f"[album] load_folder {p} 共{len(warmup_list)}张 (命中缓存{cached_hits}张)")
+        _crashlog(f"[album] load_folder {p} 共{len(warmup_list)}张 (命中缓存{cached_hits}张, boot_force={force_full_boot_load})")
 
         if has_warm_cache:
             cur_sort = self.combo_sort.currentData()
@@ -7077,19 +8598,26 @@ class AlbumPageWidget(QWidget):
                 self._enter_timeline_mode()
             else:
                 self.page_stack.setCurrentIndex(0)
+                self._select_first_item()
             self.btn_open.setEnabled(True)
         else:
-            self.lbl_loading_title.setText("⚡ 正在极速预热超清 512px 缩略图...")
+            title_txt = (
+                "⚡ 首次启动正在全量加载并校验文件夹图片..."
+                if force_full_boot_load
+                else "⚡ 正在极速预热超清 512px 缩略图..."
+            )
+            self.lbl_loading_title.setText(title_txt)
             self.progress_loading.setValue(0)
             self.lbl_loading_detail.setText(f"预热进度: 0 / {self.warmup_total} (0%)")
             self.page_stack.setCurrentIndex(1)
             self.btn_open.setEnabled(False)
 
+        use_provisional = not force_full_boot_load
         self._provisional_pending = set()
         for photo_path in warmup_list:
             self._queued_thumb_paths.add(photo_path)
             skip_meta = photo_path in valid_meta_paths
-            task = ThumbnailTask(photo_path, self.active_cache_dir, provisional_ok=True, skip_meta=skip_meta)
+            task = ThumbnailTask(photo_path, self.active_cache_dir, provisional_ok=use_provisional, skip_meta=skip_meta)
             task.setAutoDelete(False)
             task.signals.gen_id = cur_gen
             task.signals._owner_task = task
@@ -7174,14 +8702,11 @@ class AlbumPageWidget(QWidget):
             tcache = self.gallery.delegate.thumb_cache
             if is_raw_file(file_path):
                 comp = _find_companion_jpg(p)
-                if comp and comp.exists():
+                if comp is not None:
                     tcache[str(comp)] = pix
-            else:
-                for r_ext in RAW_IMAGE_EXTS:
-                    for ext_c in (r_ext, r_ext.upper()):
-                        r_cand = p.with_suffix(ext_c)
-                        if r_cand.exists():
-                            tcache[str(r_cand)] = pix
+            elif self._all_raws:
+                for r_cand in _find_companion_raws(p):
+                    tcache[str(r_cand)] = pix
 
         if self.page_stack.currentIndex() == 0:
             if not getattr(self, "_thumb_repaint_timer", None):
@@ -7225,8 +8750,9 @@ class AlbumPageWidget(QWidget):
                     self._enter_timeline_mode()
                 else:
                     self.page_stack.setCurrentIndex(0)
+                    self._select_first_item()
                     self.gallery.viewport().update()
-                if self.photos:
+                if self.photos and not self.gallery.currentIndex().isValid():
                     self.sig_selection_changed.emit(self.photos[0], 0, len(self.photos))
 
             self._start_thumb_upgrade_pass()
@@ -7414,6 +8940,7 @@ class AlbumPageWidget(QWidget):
             photo_idx = group_photos.index(photo_path)
             is_checked = photo_path in self.gallery.delegate.selected_set
             full_list = getattr(self, "_ungrouped_photos", self.photos)
+            self._viewer_opened_from_thumbnail = False
             self.photo_viewer.load_context(
                 photo_idx, group_photos,
                 thumb_cache=self.gallery.delegate.thumb_cache,
@@ -7960,6 +9487,7 @@ class AlbumPageWidget(QWidget):
             return
         idx = photo_list.index(photo_path)
         is_checked = photo_path in self.gallery.delegate.selected_set
+        self._viewer_opened_from_thumbnail = False
         self.photo_viewer.load_context(
             idx, photo_list,
             thumb_cache=self.gallery.delegate.thumb_cache,
@@ -7999,6 +9527,7 @@ class AlbumPageWidget(QWidget):
             photo_idx = full_list.index(photo_path)
             is_checked = photo_path in self.gallery.delegate.selected_set
             active_cache = getattr(self.map_view, "_thumb_cache", self.gallery.delegate.thumb_cache)
+            self._viewer_opened_from_thumbnail = False
             self.photo_viewer.load_context(
                 photo_idx, full_list,
                 thumb_cache=active_cache,
@@ -8267,14 +9796,11 @@ class AlbumPageWidget(QWidget):
         p = Path(file_path)
         if is_raw_file(file_path):
             comp = _find_companion_jpg(p)
-            if comp and comp.exists():
+            if comp is not None:
                 self.ratings[str(comp)] = rating
-        else:
-            for r_ext in RAW_IMAGE_EXTS:
-                for ext_c in (r_ext, r_ext.upper()):
-                    r_cand = p.with_suffix(ext_c)
-                    if r_cand.exists():
-                        self.ratings[str(r_cand)] = rating
+        elif self._all_raws:
+            for r_cand in _find_companion_raws(p):
+                self.ratings[str(r_cand)] = rating
         # 打星数据随缩略图管线流式到达，排序/统计在全量预热结束统一刷新，避免卡片抖动
 
     def _browse_folder(self):
@@ -8282,8 +9808,66 @@ class AlbumPageWidget(QWidget):
         if folder:
             self.load_folder(folder, record_history=True)
 
+    def _ensure_photo_zoom_transition(self):
+        host = self.window()
+        ov = getattr(self, "_photo_zoom_transition", None)
+        if ov is None or ov.parentWidget() is not host:
+            ov = PhotoZoomTransition(host)
+            self._photo_zoom_transition = ov
+        return ov
+
+    def _is_photo_zoom_transition_running(self) -> bool:
+        ov = getattr(self, "_photo_zoom_transition", None)
+        return bool(ov is not None and ov.is_running())
+
+    def _flush_album_layout_for_viewer(self, host):
+        # 自顶向下把整条布局链一次压死（必须含 main_stack），杜绝动画中途/结束后异步补算跳变
+        chain = [
+            self.header_widget,
+            self.header_widget.parentWidget(),
+            host.centralWidget() if hasattr(host, "centralWidget") else None,
+            getattr(host, "body_widget", None),
+            getattr(host, "main_stack", None),
+            self,
+            self.page_stack,
+        ]
+        for w in chain:
+            if w is not None and w.layout() is not None:
+                w.layout().activate()
+
+    def _finish_album_open_zoom(self):
+        viewer = self.photo_viewer
+        if viewer.is_async_photo_pending():
+            preview_pm = viewer.consume_async_photo_load()
+            if preview_pm is None:
+                # 动画已到位，但后台原图还没回来：保留最终帧等结果，不能撤幕。
+                return False
+            overlay = getattr(self, "_photo_zoom_transition", None)
+            if overlay is not None and not preview_pm.isNull():
+                overlay.replace_photo(preview_pm)
+        viewer._zoom_transition_cover = False
+        # 此时遮罩仍在最上层且已临时关闭不透明标志：同步把最终检视器
+        # 画进它下面的 backing store，撤幕时才能直接看到完整大图。
+        viewer.repaint()
+        viewer.setFocus(Qt.OtherFocusReason)
+        return True
+
+    def _on_album_async_photo_ready(self, path: str):
+        viewer = self.photo_viewer
+        if not viewer.has_ready_async_photo_load() or path != viewer.get_active_path():
+            return
+        overlay = getattr(self, "_photo_zoom_transition", None)
+        if overlay is not None and overlay.is_running() and not overlay.is_animating():
+            # 动画已经停在大图落点等原图：现在把后台结果落地、替换为清晰帧并撤幕。
+            overlay.finish_transition_now()
+
+    def _finish_album_close_zoom(self):
+        self.gallery.setFocus(Qt.OtherFocusReason)
+        # 与放大端同理：先让恢复后的网格真正画好，再允许遮罩隐藏。
+        self.gallery.viewport().repaint()
+
     def _on_gallery_double_clicked(self, index: QModelIndex):
-        if not index.isValid():
+        if not index.isValid() or self._is_photo_zoom_transition_running():
             return
         row = index.row()
         target_path, is_dir = self.model.get_item(row)
@@ -8292,68 +9876,350 @@ class AlbumPageWidget(QWidget):
             self.load_folder(target_path, record_history=True)
             return
 
+        vr = self.gallery.visualRect(index)
+        vp = self.gallery.viewport()
+        vp_h = max(1, vp.height())
+        y_vp = vr.center().y() if vr.isValid() else (vp_h / 2.0)
+        self._viewer_entry_snapshot = {
+            "cover_path": target_path,
+            "scroll_val": self.gallery.verticalScrollBar().value(),
+            "y_vp": y_vp,
+            "y_ratio": max(0.0, min(1.0, y_vp / float(vp_h))),
+            "vp_size": vp.size(),
+        }
+
         full_list = getattr(self, "_ungrouped_photos", self.photos)
         burst_group = self.gallery.delegate.burst_groups.get(target_path)
+        host = self.window() or self
+        overlay = self._ensure_photo_zoom_transition()
 
+        # 第一步必须在任何解码/换页/布局之前同步升幕。幕布首帧直接使用
+        # 网格当前真正绘制的缩略图，而不是拿稍后才解码出的全图顶替。
+        thumb_pix = self.gallery.delegate.thumb_cache.get(target_path)
+        if not isinstance(thumb_pix, QPixmap) or thumb_pix.isNull():
+            thumb_pix = QPixmap()
+        has_thumb = not thumb_pix.isNull()
+        src_rect, src_angle = _gallery_thumb_rect_in_host(
+            self.gallery, index, target_path,
+            thumb_pix.size() if has_thumb else QSize(), host
+        )
+        self._viewer_opened_from_thumbnail = True
+        overlay.cover_transition(
+            opening=True,
+            photo=thumb_pix,
+            start_rect=src_rect,
+            start_angle=src_angle,
+            duration=280,
+            on_finished=self._finish_album_open_zoom,
+        )
+
+        viewer = self.photo_viewer
         if burst_group and len(burst_group) > 1:
-            # 对着连拍双击：自动进第一张，并挂载全卷作为穿透开关储备
             first_photo = burst_group[0]
-            is_checked = first_photo in self.gallery.delegate.selected_set
-            self.photo_viewer.load_context(
-                0, burst_group,
-                thumb_cache=self.gallery.delegate.thumb_cache,
-                is_marked=is_checked,
-                burst_group_photos=burst_group,
-                full_photo_list=full_list
-            )
+            load_index, load_list = 0, burst_group
+            load_kwargs = {
+                "thumb_cache": self.gallery.delegate.thumb_cache,
+                "is_marked": first_photo in self.gallery.delegate.selected_set,
+                "burst_group_photos": burst_group,
+                "full_photo_list": full_list,
+            }
         else:
-            photo_idx = full_list.index(target_path) if target_path in full_list else 0
-            is_checked = target_path in self.gallery.delegate.selected_set
-            self.photo_viewer.load_context(
-                photo_idx, full_list,
-                thumb_cache=self.gallery.delegate.thumb_cache,
-                is_marked=is_checked,
-                full_photo_list=full_list
+            load_index = full_list.index(target_path) if target_path in full_list else 0
+            load_list = full_list
+            load_kwargs = {
+                "thumb_cache": self.gallery.delegate.thumb_cache,
+                "is_marked": target_path in self.gallery.delegate.selected_set,
+                "full_photo_list": full_list,
+            }
+
+        # 普通适配窗口打开：不等待原图，先用缩略图把放大动画完整播起来。
+        # 眼部特写/锁视口等需要精确目标缩放状态的模式仍走同步兜底，避免落点漂移。
+        can_async = (
+            has_thumb
+            and not viewer.is_eye_zoom_mode
+            and not viewer.lock_viewport_on_switch
+        )
+        try:
+            # 幕布已经上屏；异步路径这里只切上下文/空出图片槽位，不碰磁盘解码。
+            viewer.load_context(load_index, load_list, defer_photo=can_async, **load_kwargs)
+        except Exception:
+            # 尚未切离画廊页，只需撤掉遮罩并恢复“从缩略图进入”标记。
+            self._viewer_opened_from_thumbnail = False
+            overlay.cancel_transition()
+            raise
+
+        if can_async:
+            viewer._zoom_transition_cover = True
+            self.row1_widget.setVisible(False)
+            self.row2_gallery_box.setVisible(False)
+            self.row2_viewer_box.setVisible(True)
+            self.page_stack.setCurrentIndex(2)
+            self.sig_viewer_active.emit(True)
+            self._flush_album_layout_for_viewer(host)
+
+            # 目标矩形用缩略图宽高比预测；真实大图进视口时检视器是 zoom=1/pan=0。
+            tgt_rect = _viewer_fit_rect_for_size_in_host(viewer, thumb_pix.size(), host)
+            if tgt_rect.isEmpty():
+                viewer._load_current_photo()
+                overlay.finish_transition_now()
+                return
+            preview_edge = overlay._display_pixels_for_rect(tgt_rect)
+            if not viewer.start_async_photo_load(preview_edge):
+                viewer._load_current_photo()
+                overlay.finish_transition_now()
+                return
+            # 后台立刻开始解码 + 人脸定位；前台同一时刻已经在播放缩放动画。
+            overlay.animate_to(photo=thumb_pix, end_rect=tgt_rect, end_angle=0.0)
+            return
+
+        photo = viewer._get_display_pixmap()
+        if photo.isNull():
+            photo = viewer.current_pixmap
+
+        if not has_thumb:
+            # 占位卡片没有真实比例可复用，退化为按全图比例计算起点。
+            src_rect, src_angle = _gallery_thumb_rect_in_host(
+                self.gallery, index, target_path, photo.size(), host
             )
 
+        # 在已上屏的遮罩下切到底层大图布局，检视器暂时画深色底。
+        viewer._zoom_transition_cover = True
         self.row1_widget.setVisible(False)
         self.row2_gallery_box.setVisible(False)
         self.row2_viewer_box.setVisible(True)
         self.page_stack.setCurrentIndex(2)
-        self.photo_viewer.setFocus()
         self.sig_viewer_active.emit(True)
+        self._flush_album_layout_for_viewer(host)
+
+        # 拿到最终停靠位置
+        tgt_rect = _viewer_display_rect_in_host(viewer, host)
+
+        if photo.isNull() or src_rect.isEmpty() or tgt_rect.isEmpty():
+            # 走完整收尾：解除 cover，等最终页面完成重绘后再撤幕。
+            overlay.finish_transition_now()
+            return
+
+        # 底层布局已压实，再在幕布上切换到全图并放缩到最终停靠位置。
+        overlay.animate_to(
+            photo=photo,
+            end_rect=tgt_rect,
+            end_angle=0.0,
+        )
+
+    def _select_gallery_row(self, row: int, scroll_hint=QAbstractItemView.PositionAtCenter):
+        if row < 0 or row >= self.model.rowCount():
+            return
+        model_index = self.model.index(row, 0)
+        sm = self.gallery.selectionModel()
+        if sm is not None:
+            sm.setCurrentIndex(
+                model_index,
+                QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current,
+            )
+        else:
+            self.gallery.setCurrentIndex(model_index)
+        self.gallery.doItemsLayout()
+        self.gallery.scrollTo(model_index, scroll_hint)
+        self.gallery.setFocus()
+        self.gallery.viewport().update()
+
+    def _select_first_item(self):
+        row_count = self.model.rowCount()
+        if row_count <= 0:
+            return
+        target_row = 0
+        # 混合目录优先选中第一个图片文件，让高亮卡片和左侧 EXIF 面板严格对齐
+        for r in range(row_count):
+            _p, is_dir = self.model.get_item(r)
+            if not is_dir:
+                target_row = r
+                break
+        self._select_gallery_row(target_row, QAbstractItemView.PositionAtTop)
+        QTimer.singleShot(0, lambda r=target_row: (
+            self.page_stack.currentIndex() == 0
+            and self.gallery.scrollTo(self.model.index(r, 0), QAbstractItemView.PositionAtTop)
+        ) if r < self.model.rowCount() else None)
+
+    def _apply_return_scroll_position(self, model_index: QModelIndex, target_p: str, snap: dict | None):
+        bar = self.gallery.verticalScrollBar()
+        vp = self.gallery.viewport()
+        self.gallery.executeDelayedItemsLayout()
+
+        if snap is None:
+            self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+            return
+
+        if target_p == snap.get("cover_path"):
+            if vp.size() == snap.get("vp_size"):
+                target_val = max(bar.minimum(), min(bar.maximum(), int(snap["scroll_val"])))
+                bar.setValue(target_val)
+            else:
+                desired_y = snap["y_ratio"] * max(1, vp.height())
+                r_now = self.gallery.visualRect(model_index)
+                if r_now.isValid():
+                    delta_y = r_now.center().y() - desired_y
+                    target_val = max(bar.minimum(), min(bar.maximum(), int(round(bar.value() + delta_y))))
+                    bar.setValue(target_val)
+                else:
+                    self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+        else:
+            saved_val = max(bar.minimum(), min(bar.maximum(), int(snap["scroll_val"])))
+            bar.setValue(saved_val)
+            r_now = self.gallery.visualRect(model_index)
+            if not (r_now.isValid() and vp.rect().contains(r_now)):
+                self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+
+    def _select_and_center_photo(self, target_p: str):
+        snap = getattr(self, "_viewer_entry_snapshot", None)
+        self._viewer_entry_snapshot = None
+        if not target_p:
+            return QModelIndex()
+        for cov, grp in self.gallery.delegate.burst_groups.items():
+            if target_p in grp:
+                target_p = cov
+                break
+        target_row = -1
+        for r in range(self.model.rowCount()):
+            p, is_dir = self.model.get_item(r)
+            if p == target_p and not is_dir:
+                target_row = r
+                break
+        if target_row < 0:
+            return QModelIndex()
+
+        model_index = self.model.index(target_row, 0)
+        sm = self.gallery.selectionModel()
+        if sm is not None:
+            sm.setCurrentIndex(
+                model_index,
+                QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current,
+            )
+        else:
+            self.gallery.setCurrentIndex(model_index)
+        self.gallery.doItemsLayout()
+        self._apply_return_scroll_position(model_index, target_p, snap)
+        if not self._is_photo_zoom_transition_running():
+            self.gallery.setFocus()
+        return model_index
+
+    def _restore_gallery_from_viewer(self, target_p: str, freeze: bool = True):
+        """把界面从全图页切回网格并恢复原缩略图位置，返回落点对应的 model index。"""
+        win = self.window()
+        host = win if win is not None else self
+        vp = self.gallery.viewport()
+        restored_index = QModelIndex()
+        if freeze:
+            host.setUpdatesEnabled(False)
+            vp.setUpdatesEnabled(False)
+        try:
+            self.row2_viewer_box.setVisible(False)
+            self.row1_widget.setVisible(True)
+            self.row2_gallery_box.setVisible(True)
+            self.page_stack.setCurrentIndex(0)
+            self.sig_viewer_active.emit(False)
+
+            # 自顶向下把整条布局链一次压实，避免顶栏 44px -> 78px 晚一帧把列表往下顶
+            chain = [
+                self.header_widget,
+                self.header_widget.parentWidget(),
+                host.centralWidget() if hasattr(host, "centralWidget") else None,
+                getattr(host, "body_widget", None),
+                getattr(host, "main_stack", None),
+                self,
+                self.gallery_container,
+            ]
+            for w in chain:
+                if w is not None and w.layout() is not None:
+                    w.layout().activate()
+
+            self.gallery.recalculate_grid()
+            restored_index = self._select_and_center_photo(target_p)
+        finally:
+            if freeze:
+                def _finish_unfreeze():
+                    vp.setUpdatesEnabled(True)
+                    host.setUpdatesEnabled(True)
+                    vp.update()
+                QTimer.singleShot(16, _finish_unfreeze)
+        return restored_index
 
     def _on_viewer_back(self, return_index: int):
-        self.row1_widget.setVisible(True)
-        self.row2_gallery_box.setVisible(True)
-        self.row2_viewer_box.setVisible(False)
+        target_p = self.photo_viewer.get_active_path()
+        if not target_p and 0 <= return_index < len(self.photo_viewer.photo_list):
+            target_p = self.photo_viewer.photo_list[return_index]
+
         if self.combo_sort.currentData() == "timeline":
-            cur_p = self.photo_viewer.get_active_path()
-            if cur_p:
-                self.timeline_view.sync_photo_path(cur_p)
+            self._viewer_opened_from_thumbnail = False
+            self.row1_widget.setVisible(True)
+            self.row2_gallery_box.setVisible(True)
+            self.row2_viewer_box.setVisible(False)
+            if target_p:
+                self.timeline_view.sync_photo_path(target_p)
             self.page_stack.setCurrentIndex(5)
             self.timeline_view.setFocus()
             self.sig_viewer_active.emit(False)
             return
-        self.page_stack.setCurrentIndex(0)
-        self.sig_viewer_active.emit(False)
 
-        # 精确反查当前正在看的照片（如果属于某连拍堆则定位到其封面卡）
-        target_p = self.photo_viewer.get_active_path()
-        if not target_p and 0 <= return_index < len(self.photo_viewer.photo_list):
-            target_p = self.photo_viewer.photo_list[return_index]
-        if target_p:
-            for cov, grp in self.gallery.delegate.burst_groups.items():
-                if target_p in grp:
-                    target_p = cov
-                    break
-            for r in range(self.model.rowCount()):
-                p, is_dir = self.model.get_item(r)
-                if p == target_p and not is_dir:
-                    model_index = self.model.index(r, 0)
-                    self.gallery.setCurrentIndex(model_index)
-                    self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
-                    break
+        if self._is_photo_zoom_transition_running():
+            return
+        from_thumbnail = bool(getattr(self, "_viewer_opened_from_thumbnail", False))
+        self._viewer_opened_from_thumbnail = False
+
+        if from_thumbnail:
+            host = self.window() or self
+            overlay = self._ensure_photo_zoom_transition()
+            photo = self.photo_viewer._get_display_pixmap()
+            if photo.isNull():
+                photo = self.photo_viewer.current_pixmap
+
+            start_rect = _viewer_display_rect_in_host(self.photo_viewer, host)
+
+            if photo.isNull() or start_rect.isEmpty():
+                self._restore_gallery_from_viewer(target_p, freeze=False)
+                self._finish_album_close_zoom()
+                return
+
+            # 第一步：先原位盖住当前大图并同步上屏，此时底层仍是完整检视器。
+            # 不能先恢复画廊，否则缩略图页会先被合成一帧，再被大图遮罩盖回去。
+            overlay.cover_transition(
+                opening=False,
+                photo=photo,
+                start_rect=start_rect,
+                start_angle=0.0,
+                duration=220,
+                on_finished=self._finish_album_close_zoom,
+            )
+
+            # 第二步：遮罩已挡住整个窗口，再在下面恢复画廊并居中定位。
+            restored_index = self._restore_gallery_from_viewer(target_p, freeze=False)
+
+            if restored_index.isValid():
+                cover_path, _is_dir = self.model.get_item(restored_index.row())
+                # 落点按网格真正使用的缩略图尺寸计算，而不是全图比例。
+                thumb_pix = self.gallery.delegate.thumb_cache.get(cover_path)
+                geom_size = (
+                    thumb_pix.size()
+                    if isinstance(thumb_pix, QPixmap) and not thumb_pix.isNull()
+                    else photo.size()
+                )
+                tgt_rect, tgt_angle = _gallery_thumb_rect_in_host(
+                    self.gallery, restored_index, cover_path, geom_size, host
+                )
+                if not tgt_rect.isEmpty():
+                    # 第三步：幕布与落点都已就绪，缩回缩略图。
+                    overlay.animate_to(
+                        photo=photo,
+                        end_rect=tgt_rect,
+                        end_angle=tgt_angle,
+                    )
+                    return
+
+            # 没有可用落点也要正常撤幕并显示恢复后的画廊。
+            overlay.finish_transition_now()
+            return
+
+        self._restore_gallery_from_viewer(target_p, freeze=True)
+
 
     def _on_current_changed(self, current: QModelIndex, previous: QModelIndex):
         if current.isValid():
@@ -8362,6 +10228,1303 @@ class AlbumPageWidget(QWidget):
             if not is_dir and path in self.photos:
                 photo_idx = self.photos.index(path)
                 self.sig_selection_changed.emit(path, photo_idx, len(self.photos))
+
+# ==============================================================================
+# 暗房自定义多标签悬浮窗 + Win11 风格可折叠分组画廊
+# ==============================================================================
+_TAG_COLOR_PALETTE = [
+    "#38bdf8", "#f43f5e", "#f59e0b", "#10b981",
+    "#a855f7", "#ec4899", "#eab308", "#06b6d4",
+]
+
+
+class DarkroomTagPopup(QDialog):
+    """
+    轻量悬浮标签卡（网格选中按 E / 大图预览按 E 或点按钮直接弹出）：
+    - 展示全部已有标签（按权重优先序 #1, #2...），支持上移/下移权重、换色、改名、删除
+    - 输入时实时过滤已有标签，精确重名禁建；近似词（如“摇头” vs “摇头晃脑”）黄条防呆防拆词
+    """
+    sig_tags_changed = Signal()
+
+    def __init__(
+        self,
+        parent,
+        target_photos: list[str],
+        tag_defs: list[dict],
+        photo_tags: dict[str, list[str]],
+        all_darkroom_photos: list[str],
+        anchor_global: QPoint | None = None,
+    ):
+        super().__init__(parent)
+        self.target_photos = list(target_photos)
+        self.tag_defs = tag_defs
+        self.photo_tags = photo_tags
+        self.all_darkroom_photos = all_darkroom_photos
+        self._pending_color = _TAG_COLOR_PALETTE[len(tag_defs) % len(_TAG_COLOR_PALETTE)]
+        self._force_similar_name = ""
+
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self._subdialog_open = False
+        self._outside_filter_installed = False
+        self.setFixedWidth(360)
+        self.setMaximumHeight(460)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #16161b;
+                border: 1px solid #3f3f46;
+                border-radius: 8px;
+                color: #f4f4f5;
+            }
+            QLineEdit {
+                background-color: #101014;
+                border: 1px solid #3f3f46;
+                border-radius: 5px;
+                padding: 6px 8px;
+                color: #ffffff;
+                font-size: 12px;
+            }
+            QLineEdit:focus { border-color: #38bdf8; }
+            QPushButton {
+                background-color: #27272a;
+                border: 1px solid #3f3f46;
+                border-radius: 4px;
+                padding: 4px 8px;
+                color: #e4e4e7;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }
+        """)
+
+        self._init_ui()
+        self._rebuild_rows()
+
+        if anchor_global is not None:
+            screen = QApplication.screenAt(anchor_global) or QApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                self.adjustSize()
+                x = max(geo.left() + 8, min(geo.right() - self.width() - 8, anchor_global.x() - self.width() // 2))
+                y = max(geo.top() + 8, min(geo.bottom() - self.height() - 8, anchor_global.y() + 12))
+                self.move(x, y)
+
+        self.edit_search.setAttribute(Qt.WA_InputMethodEnabled, True)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._outside_filter_installed = True
+        self.activateWindow()
+        self.edit_search.setFocus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.activateWindow()
+        self.raise_()
+        self.edit_search.setFocus()
+
+    def closeEvent(self, event):
+        if self._outside_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                try:
+                    app.removeEventFilter(self)
+                except Exception:
+                    pass
+            self._outside_filter_installed = False
+        super().closeEvent(event)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonPress and not self._subdialog_open and self.isVisible():
+            if QApplication.activeModalWidget() in (None, self) and QApplication.activePopupWidget() is None:
+                gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QCursor.pos()
+                if not self.frameGeometry().contains(gpos):
+                    self.close()
+                    return False
+        return super().eventFilter(obj, event)
+
+    def _init_ui(self):
+        v = QVBoxLayout(self)
+        v.setContentsMargins(12, 10, 12, 10)
+        v.setSpacing(8)
+
+        head = QHBoxLayout()
+        if len(self.target_photos) == 1:
+            title_txt = f"🏷️ 标签 · {Path(self.target_photos[0]).name}"
+        elif len(self.target_photos) > 1:
+            title_txt = f"🏷️ 批量标签 ({len(self.target_photos)} 张)"
+        else:
+            title_txt = "🏷️ 管理暗房标签库（权重排序）"
+        lbl_t = QLabel(title_txt)
+        lbl_t.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
+        head.addWidget(lbl_t, stretch=1)
+
+        btn_close = QPushButton("✕")
+        btn_close.setFixedSize(22, 22)
+        btn_close.setStyleSheet("QPushButton { background: transparent; border: none; color: #a1a1aa; font-weight: bold; } QPushButton:hover { color: #ffffff; }")
+        btn_close.clicked.connect(self.close)
+        head.addWidget(btn_close)
+        v.addLayout(head)
+
+        # 搜索 / 新建行
+        in_row = QHBoxLayout()
+        in_row.setSpacing(6)
+
+        self.btn_color_dot = QPushButton()
+        self.btn_color_dot.setFixedSize(22, 26)
+        self.btn_color_dot.setToolTip("点击选择新标签颜色")
+        self._refresh_color_dot()
+        self.btn_color_dot.clicked.connect(self._pick_new_color)
+        in_row.addWidget(self.btn_color_dot)
+
+        self.edit_search = QLineEdit()
+        self.edit_search.setPlaceholderText("搜索已有标签，或输入新标签回车创建...")
+        self.edit_search.textChanged.connect(self._on_input_changed)
+        self.edit_search.returnPressed.connect(self._on_input_enter)
+        in_row.addWidget(self.edit_search, stretch=1)
+
+        self.btn_create = QPushButton("+ 新建")
+        self.btn_create.setStyleSheet("QPushButton { background-color: #0284c7; border: none; color: #ffffff; padding: 6px 10px; } QPushButton:hover { background-color: #0369a1; } QPushButton:disabled { background-color: #27272a; color: #52525b; }")
+        self.btn_create.clicked.connect(self._on_create_clicked)
+        in_row.addWidget(self.btn_create)
+        v.addLayout(in_row)
+
+        # 相似词防分裂提示条（如：摇头 vs 摇头晃脑）
+        self.warn_frame = QFrame()
+        self.warn_frame.setVisible(False)
+        self.warn_frame.setStyleSheet("QFrame { background-color: #292011; border: 1px solid #d97706; border-radius: 5px; padding: 4px; }")
+        wf_l = QHBoxLayout(self.warn_frame)
+        wf_l.setContentsMargins(6, 4, 6, 4)
+        wf_l.setSpacing(6)
+        self.lbl_warn = QLabel()
+        self.lbl_warn.setWordWrap(True)
+        self.lbl_warn.setStyleSheet("color: #fde047; font-size: 11px; border: none;")
+        wf_l.addWidget(self.lbl_warn, stretch=1)
+        self.btn_force_create = QPushButton("仍要新建")
+        self.btn_force_create.setStyleSheet("QPushButton { background-color: #b45309; border: none; color: #ffffff; padding: 3px 8px; } QPushButton:hover { background-color: #d97706; }")
+        self.btn_force_create.clicked.connect(self._force_create_now)
+        wf_l.addWidget(self.btn_force_create)
+        v.addWidget(self.warn_frame)
+
+        # 已有标签列表（权重序）
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setMinimumHeight(210)
+        self.scroll.setStyleSheet("QScrollArea { border: 1px solid #27272f; background: #101014; border-radius: 6px; }")
+        self.list_host = QWidget()
+        self.list_host.setStyleSheet("background: #101014;")
+        self.list_layout = QVBoxLayout(self.list_host)
+        self.list_layout.setContentsMargins(6, 6, 6, 6)
+        self.list_layout.setSpacing(4)
+        self.scroll.setWidget(self.list_host)
+        v.addWidget(self.scroll, stretch=1)
+
+        foot = QHBoxLayout()
+        btn_clear_all_tags = QPushButton("🗑️ 清除所有标签")
+        btn_clear_all_tags.setStyleSheet("QPushButton { background-color: rgba(239, 68, 68, 20); border: 1px solid #7f1d1d; color: #f87171; border-radius: 4px; padding: 4px 8px; font-size: 11px; } QPushButton:hover { background-color: #7f1d1d; color: #ffffff; }")
+        btn_clear_all_tags.setToolTip("清空暗房中全部照片已打的标签记录（保留标签分类模板）")
+        btn_clear_all_tags.clicked.connect(self._clear_all_photos_tags)
+        foot.addWidget(btn_clear_all_tags)
+
+        lbl_hint = QLabel("顺序即权重 (#1最高) · Esc关闭")
+        lbl_hint.setStyleSheet("color: #71717a; font-size: 10px; margin-left: 4px;")
+        foot.addWidget(lbl_hint)
+        foot.addStretch()
+        if self.target_photos:
+            btn_clear = QPushButton("清空此图标签")
+            btn_clear.clicked.connect(self._clear_target_tags)
+            foot.addWidget(btn_clear)
+        v.addLayout(foot)
+
+    def _refresh_color_dot(self):
+        self.btn_color_dot.setStyleSheet(
+            f"QPushButton {{ background-color: {self._pending_color}; border: 1px solid #ffffff; border-radius: 4px; }}"
+        )
+
+    def _pick_new_color(self):
+        self._subdialog_open = True
+        try:
+            c = QColorDialog.getColor(QColor(self._pending_color), self, "选择标签颜色")
+            if c.isValid():
+                self._pending_color = c.name()
+                self._refresh_color_dot()
+        finally:
+            self._subdialog_open = False
+            self.activateWindow()
+            self.edit_search.setFocus()
+
+    def _find_similar_tags(self, kw: str) -> list[str]:
+        low = kw.strip().lower()
+        if not low:
+            return []
+        out = []
+        for td in self.tag_defs:
+            nl = td["name"].lower()
+            if nl == low:
+                continue
+            if low in nl or nl in low:
+                out.append(td["name"])
+        return out
+
+    def _on_input_changed(self, _text: str):
+        self._force_similar_name = ""
+        self.warn_frame.setVisible(False)
+        self._rebuild_rows()
+
+    def _on_input_enter(self):
+        txt = self.edit_search.text().strip()
+        if not txt:
+            return
+        for td in self.tag_defs:
+            if td["name"].lower() == txt.lower():
+                if self.target_photos:
+                    self._toggle_tag_on_targets(td["name"])
+                    self.edit_search.clear()
+                return
+        self._on_create_clicked()
+
+    def _on_create_clicked(self):
+        txt = self.edit_search.text().strip()
+        if not txt:
+            return
+        for td in self.tag_defs:
+            if td["name"].lower() == txt.lower():
+                if self.target_photos:
+                    self._toggle_tag_on_targets(td["name"])
+                    self.edit_search.clear()
+                return
+
+        similar = self._find_similar_tags(txt)
+        if similar and self._force_similar_name != txt:
+            self._force_similar_name = txt
+            self.lbl_warn.setText(f"⚠️ 已有相似标签「{' / '.join(similar[:2])}」，点下方标签可直接选用；确认要拆新词请点右侧：")
+            self.warn_frame.setVisible(True)
+            return
+
+        self._create_tag(txt)
+
+    def _force_create_now(self):
+        txt = self.edit_search.text().strip()
+        if txt:
+            self._create_tag(txt)
+
+    def _create_tag(self, name: str):
+        self.tag_defs.append({"name": name, "color": self._pending_color})
+        self._pending_color = _TAG_COLOR_PALETTE[len(self.tag_defs) % len(_TAG_COLOR_PALETTE)]
+        self._refresh_color_dot()
+        self.warn_frame.setVisible(False)
+        self._force_similar_name = ""
+        if self.target_photos:
+            for fp in self.target_photos:
+                lst = self.photo_tags.setdefault(fp, [])
+                if name not in lst:
+                    lst.append(name)
+        self.edit_search.clear()
+        self._rebuild_rows()
+        self.sig_tags_changed.emit()
+
+    def _toggle_tag_on_targets(self, tag_name: str):
+        if not self.target_photos:
+            return
+        all_have = all(tag_name in self.photo_tags.get(fp, []) for fp in self.target_photos)
+        for fp in self.target_photos:
+            lst = self.photo_tags.setdefault(fp, [])
+            if all_have:
+                if tag_name in lst:
+                    lst.remove(tag_name)
+                if not lst:
+                    self.photo_tags.pop(fp, None)
+            else:
+                if tag_name not in lst:
+                    lst.append(tag_name)
+        self._rebuild_rows()
+        self.sig_tags_changed.emit()
+
+    def _clear_target_tags(self):
+        for fp in self.target_photos:
+            self.photo_tags.pop(fp, None)
+        self._rebuild_rows()
+        self.sig_tags_changed.emit()
+
+    def _clear_all_photos_tags(self):
+        if not self.photo_tags:
+            return
+        self._subdialog_open = True
+        try:
+            ret = QMessageBox.question(
+                self, "确认清除所有标签",
+                f"是否清空当前暗房全部 {len(self.photo_tags)} 张照片上已打的标签记录？\n\n（标签分类模板库仍会保留）",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if ret == QMessageBox.Yes:
+                self.photo_tags.clear()
+                self._rebuild_rows()
+                self.sig_tags_changed.emit()
+        finally:
+            self._subdialog_open = False
+            self.activateWindow()
+            self.edit_search.setFocus()
+
+    def _move_weight(self, idx: int, delta: int):
+        new_i = idx + delta
+        if not (0 <= new_i < len(self.tag_defs)):
+            return
+        self.tag_defs[idx], self.tag_defs[new_i] = self.tag_defs[new_i], self.tag_defs[idx]
+        self._rebuild_rows()
+        self.sig_tags_changed.emit()
+
+    def _change_tag_color(self, idx: int):
+        td = self.tag_defs[idx]
+        self._subdialog_open = True
+        try:
+            c = QColorDialog.getColor(QColor(td["color"]), self, f"修改「{td['name']}」颜色")
+            if c.isValid():
+                td["color"] = c.name()
+                self._rebuild_rows()
+                self.sig_tags_changed.emit()
+        finally:
+            self._subdialog_open = False
+            self.activateWindow()
+            self.edit_search.setFocus()
+
+    def _rename_tag(self, idx: int):
+        old_name = self.tag_defs[idx]["name"]
+        self._subdialog_open = True
+        try:
+            new_name, ok = QInputDialog.getText(self, "重命名标签", "输入新名称:", text=old_name)
+            if not ok or not new_name.strip():
+                return
+            new_name = new_name.strip()
+            if new_name == old_name:
+                return
+            if any(i != idx and td["name"].lower() == new_name.lower() for i, td in enumerate(self.tag_defs)):
+                QMessageBox.warning(self, "重名", f"标签「{new_name}」已存在！")
+                return
+            self.tag_defs[idx]["name"] = new_name
+            for fp, lst in list(self.photo_tags.items()):
+                if old_name in lst:
+                    new_lst = []
+                    for x in lst:
+                        val = new_name if x == old_name else x
+                        if val not in new_lst:
+                            new_lst.append(val)
+                    self.photo_tags[fp] = new_lst
+            self._rebuild_rows()
+            self.sig_tags_changed.emit()
+        finally:
+            self._subdialog_open = False
+            self.activateWindow()
+            self.edit_search.setFocus()
+
+    def _delete_tag(self, idx: int):
+        tname = self.tag_defs[idx]["name"]
+        self.tag_defs.pop(idx)
+        for fp in list(self.photo_tags.keys()):
+            lst = self.photo_tags[fp]
+            if tname in lst:
+                lst.remove(tname)
+                if not lst:
+                    self.photo_tags.pop(fp, None)
+        self._rebuild_rows()
+        self.sig_tags_changed.emit()
+
+    def _rebuild_rows(self):
+        while self.list_layout.count():
+            item = self.list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        kw = self.edit_search.text().strip().lower()
+        exact_hit = any(td["name"].lower() == kw for td in self.tag_defs) if kw else False
+        self.btn_create.setEnabled(bool(kw) and not exact_hit)
+
+        counts = {}
+        for fp in self.all_darkroom_photos:
+            for tn in self.photo_tags.get(fp, []):
+                counts[tn] = counts.get(tn, 0) + 1
+
+        selected_tag_names = set()
+        if self.target_photos:
+            for fp in self.target_photos:
+                for tn in self.photo_tags.get(fp, []):
+                    selected_tag_names.add(tn)
+
+        active_indices = []
+        candidate_indices = []
+        for i, td in enumerate(self.tag_defs):
+            tname = td["name"]
+            if kw and (kw not in tname.lower()):
+                continue
+            if tname in selected_tag_names:
+                active_indices.append(i)
+            else:
+                candidate_indices.append(i)
+
+        if not active_indices and not candidate_indices:
+            lbl_empty = QLabel("暂无匹配标签，上方输入名字回车即可秒建" if kw else "暂无标签，上方输入名字回车即可秒建")
+            lbl_empty.setAlignment(Qt.AlignCenter)
+            lbl_empty.setStyleSheet("color: #71717a; font-size: 11px; padding: 24px;")
+            self.list_layout.addWidget(lbl_empty)
+            self.list_layout.addStretch()
+            return
+
+        def _make_section_header(title: str, count: int, color_hex: str):
+            hdr = QFrame()
+            hdr.setStyleSheet("QFrame { background: transparent; border: none; }")
+            hl = QHBoxLayout(hdr)
+            hl.setContentsMargins(2, 6, 2, 2)
+            hl.setSpacing(6)
+            lbl_txt = QLabel(f"{title} ({count})")
+            lbl_txt.setStyleSheet(f"color: {color_hex}; font-size: 11px; font-weight: bold; border: none;")
+            hl.addWidget(lbl_txt)
+            line = QFrame()
+            line.setFrameShape(QFrame.HLine)
+            line.setStyleSheet("border-top: 1px solid #27272f; max-height: 1px;")
+            hl.addWidget(line, stretch=1)
+            return hdr
+
+        # ==================== 1. 上层：高亮已选标签组 ====================
+        if active_indices:
+            self.list_layout.addWidget(_make_section_header("✨ 本图已选标签 (按权重序)", len(active_indices), "#38bdf8"))
+            for idx in active_indices:
+                td = self.tag_defs[idx]
+                tname = td["name"]
+                tcol = td["color"]
+
+                row_w = QFrame()
+                # 高亮深蓝底色 + 亮蓝描边
+                row_w.setStyleSheet(
+                    "QFrame { background-color: #0c2638; border: 1.2px solid #0284c7; border-radius: 6px; }"
+                )
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(8, 4, 6, 4)
+                rl.setSpacing(6)
+
+                lbl_rank = QLabel(f"#{idx + 1}")
+                lbl_rank.setFixedWidth(24)
+                lbl_rank.setStyleSheet("color: #38bdf8; font-size: 10px; font-family: Consolas; font-weight: bold; border: none;")
+                rl.addWidget(lbl_rank)
+
+                dot_btn = QPushButton()
+                dot_btn.setFixedSize(14, 14)
+                dot_btn.setToolTip("点击改色")
+                dot_btn.setStyleSheet(f"QPushButton {{ background-color: {tcol}; border: 1px solid #ffffff; border-radius: 7px; padding: 0; }}")
+                dot_btn.clicked.connect(lambda ch=False, i=idx: self._change_tag_color(i))
+                rl.addWidget(dot_btn)
+
+                btn_pick = QPushButton(f"★ {tname} ({counts.get(tname, 0)})")
+                btn_pick.setToolTip("点击取消此标签")
+                btn_pick.setStyleSheet(
+                    "QPushButton { text-align: left; background: transparent; border: none; padding: 2px 4px; "
+                    "color: #ffffff; font-weight: bold; font-size: 12px; }"
+                    "QPushButton:hover { color: #f87171; }"
+                )
+                btn_pick.clicked.connect(lambda ch=False, n=tname: self._toggle_tag_on_targets(n))
+                rl.addWidget(btn_pick, stretch=1)
+
+                for txt_b, tip_b, fn in (
+                    ("↑", "提高权重优先级", lambda ch=False, i=idx: self._move_weight(i, -1)),
+                    ("↓", "降低权重优先级", lambda ch=False, i=idx: self._move_weight(i, 1)),
+                    ("✎", "重命名标签", lambda ch=False, i=idx: self._rename_tag(i)),
+                    ("✕", "取消此标签", lambda ch=False, n=tname: self._toggle_tag_on_targets(n)),
+                ):
+                    sb = QPushButton(txt_b)
+                    sb.setFixedSize(22, 22)
+                    sb.setToolTip(tip_b)
+                    sb.setStyleSheet("QPushButton { background: #16324a; border: 1px solid #0369a1; padding: 0; font-size: 10px; color: #e0f2fe; } QPushButton:hover { border-color: #38bdf8; color: #ffffff; }")
+                    sb.clicked.connect(fn)
+                    rl.addWidget(sb)
+
+                self.list_layout.addWidget(row_w)
+
+        # ==================== 2. 下层：微暗候选标签组 ====================
+        if candidate_indices:
+            sec_title = "🏷️ 库中候选标签 (点击贴上)" if active_indices else "🏷️ 库中标签 (点击贴上)"
+            self.list_layout.addWidget(_make_section_header(sec_title, len(candidate_indices), "#71717a"))
+            for idx in candidate_indices:
+                td = self.tag_defs[idx]
+                tname = td["name"]
+                tcol = td["color"]
+
+                row_w = QFrame()
+                # 微暗哑光底色 + 深灰微边框
+                row_w.setStyleSheet(
+                    "QFrame { background-color: #141418; border: 1px solid #27272f; border-radius: 6px; }"
+                    "QFrame:hover { background-color: #1c1c24; border-color: #3f3f46; }"
+                )
+                rl = QHBoxLayout(row_w)
+                rl.setContentsMargins(8, 4, 6, 4)
+                rl.setSpacing(6)
+
+                lbl_rank = QLabel(f"#{idx + 1}")
+                lbl_rank.setFixedWidth(24)
+                lbl_rank.setStyleSheet("color: #52525b; font-size: 10px; font-family: Consolas; border: none;")
+                rl.addWidget(lbl_rank)
+
+                dot_btn = QPushButton()
+                dot_btn.setFixedSize(14, 14)
+                dot_btn.setToolTip("点击改色")
+                dot_btn.setStyleSheet(f"QPushButton {{ background-color: {tcol}; border: 1px solid #52525b; border-radius: 7px; padding: 0; }}")
+                dot_btn.clicked.connect(lambda ch=False, i=idx: self._change_tag_color(i))
+                rl.addWidget(dot_btn)
+
+                btn_pick = QPushButton(f"+ {tname} ({counts.get(tname, 0)})")
+                btn_pick.setToolTip("点击为照片贴上此标签")
+                btn_pick.setStyleSheet(
+                    "QPushButton { text-align: left; background: transparent; border: none; padding: 2px 4px; "
+                    "color: #a1a1aa; font-size: 12px; }"
+                    "QPushButton:hover { color: #38bdf8; font-weight: bold; }"
+                )
+                btn_pick.clicked.connect(lambda ch=False, n=tname: self._toggle_tag_on_targets(n))
+                rl.addWidget(btn_pick, stretch=1)
+
+                for txt_b, tip_b, fn in (
+                    ("↑", "提高权重优先级", lambda ch=False, i=idx: self._move_weight(i, -1)),
+                    ("↓", "降低权重优先级", lambda ch=False, i=idx: self._move_weight(i, 1)),
+                    ("✎", "重命名标签", lambda ch=False, i=idx: self._rename_tag(i)),
+                    ("✕", "从库中删除", lambda ch=False, i=idx: self._delete_tag(i)),
+                ):
+                    sb = QPushButton(txt_b)
+                    sb.setFixedSize(22, 22)
+                    sb.setToolTip(tip_b)
+                    sb.setStyleSheet("QPushButton { background: #1c1c22; border: 1px solid #2e2e36; padding: 0; font-size: 10px; color: #71717a; } QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }")
+                    sb.clicked.connect(fn)
+                    rl.addWidget(sb)
+
+                self.list_layout.addWidget(row_w)
+
+        self.list_layout.addStretch()
+
+
+class DarkroomGroupedGalleryView(QAbstractScrollArea):
+    """
+    Windows 11 资源管理器级暗房可折叠分组画廊：
+    - 平铺模式下零分组头，体验与原画廊 100% 一致
+    - 分组模式下支持全宽折叠标题行 (⌄ / ›)、右键「折叠组 / 扩展所有组 / 折叠所有组」、跨组键盘方向导航
+    - 完整保留锚点缩放锁定、Shift 批量移入废片篓、连拍右键飞出、E 键弹出标签悬浮窗
+    """
+    doubleClicked = Signal(QModelIndex)
+    sig_zoom_requested = Signal(int)
+    sig_selection_state_changed = Signal()
+    sig_card_badge_clicked = Signal(str, str)
+    sig_burst_right_clicked = Signal(str, QRect)
+    sig_tag_popup_requested = Signal(str, QPoint)
+
+    HEADER_HEIGHT = 36
+
+    def __init__(self, parent=None, cull_mode="reject"):
+        super().__init__(parent)
+        self.is_darkroom = True
+        self.cull_mode = cull_mode
+        self.base_card_width = 220
+        self.spacing_px = 6
+        self.last_clicked_row = -1
+
+        self.delegate = AdvancedCardDelegate(self, is_darkroom=True, cull_mode=cull_mode)
+        self._model: PhotoListModel | None = None
+        self._sel_model = QItemSelectionModel(None, self)
+
+        self.groups: list[dict] = []  # [{"key": str, "title": str, "color": str, "rows": [int, ...]}]
+        self.collapsed_groups: set[str] = set()
+        self._header_layouts: list[tuple[dict, QRect]] = []
+        self._card_layouts: list[tuple[int, QRect]] = []
+        self._row_to_rect: dict[int, QRect] = {}
+        self._row_to_group_key: dict[int, str] = {}
+        self._total_doc_h = 0
+
+        self._hover_row = -1
+        self._hover_header_key: str | None = None
+        self._focused_header_key: str | None = None
+
+        self._zoom_anchor_row = -1
+        self._zoom_anchor_path = None
+        self._zoom_anchor_y_vp = None
+        self._zoom_anchor_is_selected = False
+        self._zoom_anchor_ts = 0.0
+        self._is_zoom_anchoring = False
+
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setStyleSheet("QAbstractScrollArea { background-color: #121214; border: none; outline: none; }")
+        self.viewport().setStyleSheet("background-color: #121214;")
+
+        settings = QSettings("AnicropGeeks", "AnicropStudio")
+        step_val = int(settings.value("mouse_scroll_step", 60))
+        self.verticalScrollBar().setSingleStep(step_val)
+        self.verticalScrollBar().valueChanged.connect(self._on_scrollbar_moved)
+
+    def setModel(self, model: PhotoListModel):
+        if self._model is not None:
+            try:
+                self._model.modelReset.disconnect(self._on_model_reset)
+            except Exception:
+                pass
+        self._model = model
+        self._sel_model.setModel(model)
+        if model is not None:
+            model.modelReset.connect(self._on_model_reset)
+        self._relayout()
+
+    def model(self):
+        return self._model
+
+    def selectionModel(self):
+        return self._sel_model
+
+    def currentIndex(self) -> QModelIndex:
+        return self._sel_model.currentIndex()
+
+    def setCurrentIndex(self, index: QModelIndex):
+        if index.isValid():
+            self._focused_header_key = None
+            self._sel_model.setCurrentIndex(index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current)
+        else:
+            self._sel_model.clear()
+        self.viewport().update()
+
+    def set_groups(self, groups: list[dict]):
+        self.groups = list(groups)
+        valid_keys = {g["key"] for g in self.groups}
+        self.collapsed_groups &= valid_keys
+        if self._focused_header_key not in valid_keys:
+            self._focused_header_key = None
+        # 强制清空旧的卡片布局与行映射，重新生成
+        self._card_layouts.clear()
+        self._row_to_rect.clear()
+        self._row_to_group_key.clear()
+        self._header_layouts.clear()
+        self._relayout()
+        self.viewport().update()
+
+    def _on_model_reset(self):
+        self._relayout()
+
+    def update_scroll_step(self, step: int):
+        self.verticalScrollBar().setSingleStep(max(15, min(250, step)))
+
+    def recalculate_grid(self):
+        self._relayout()
+
+    def doItemsLayout(self):
+        self._relayout()
+
+    def executeDelayedItemsLayout(self):
+        self._relayout()
+
+    def visualRect(self, index: QModelIndex) -> QRect:
+        if not index.isValid():
+            return QRect()
+        r = self._row_to_rect.get(index.row())
+        if r is None:
+            return QRect()
+        return r.translated(0, -self.verticalScrollBar().value())
+
+    def scrollTo(self, index: QModelIndex, hint=QAbstractItemView.EnsureVisible):
+        if not index.isValid():
+            return
+        doc_r = self._row_to_rect.get(index.row())
+        if doc_r is None:
+            return
+        bar = self.verticalScrollBar()
+        vp_h = max(1, self.viewport().height())
+        if hint == QAbstractItemView.PositionAtCenter:
+            target = doc_r.center().y() - vp_h // 2
+        elif hint == QAbstractItemView.PositionAtTop:
+            target = doc_r.top() - 8
+        else:
+            cur = bar.value()
+            if doc_r.top() < cur + 8:
+                target = doc_r.top() - 8
+            elif doc_r.bottom() > cur + vp_h - 8:
+                target = doc_r.bottom() - vp_h + 8
+            else:
+                return
+        self._is_zoom_anchoring = True
+        try:
+            bar.setValue(max(bar.minimum(), min(bar.maximum(), int(target))))
+        finally:
+            self._is_zoom_anchoring = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout()
+
+    def _relayout(self):
+        vp_w = self.viewport().width()
+        vp_h = max(1, self.viewport().height())
+        if vp_w <= 20:
+            return
+
+        pad = 10
+        inner_w = max(120, vp_w - pad * 2)
+        card_w = max(120, min(inner_w, self.base_card_width))
+        card_h = int(card_w * 1.18)
+        self.delegate.set_card_size(QSize(card_w, card_h))
+
+        sp = self.spacing_px
+        cols = max(1, (inner_w + sp) // (card_w + sp))
+        used_w = cols * card_w + (cols - 1) * sp
+        start_x = pad + max(0, (inner_w - used_w) // 2)
+
+        self._header_layouts = []
+        self._card_layouts = []
+        self._row_to_rect = {}
+        self._row_to_group_key = {}
+
+        cur_y = pad
+        n_rows = self._model.rowCount() if self._model is not None else 0
+
+        if self.groups:
+            for g in self.groups:
+                gkey = g["key"]
+                hdr_rect = QRect(pad, cur_y, inner_w, self.HEADER_HEIGHT)
+                self._header_layouts.append((g, hdr_rect))
+                cur_y += self.HEADER_HEIGHT + 6
+
+                rows_in_g = g.get("rows", [])
+                for r in rows_in_g:
+                    self._row_to_group_key[r] = gkey
+
+                if gkey in self.collapsed_groups:
+                    cur_y += 4
+                    continue
+
+                for idx_in_g, row in enumerate(rows_in_g):
+                    if not (0 <= row < n_rows):
+                        continue
+                    c = idx_in_g % cols
+                    r_line = idx_in_g // cols
+                    cx = start_x + c * (card_w + sp)
+                    cy = cur_y + r_line * (card_h + sp)
+                    rect = QRect(cx, cy, card_w, card_h)
+                    self._card_layouts.append((row, rect))
+                    self._row_to_rect[row] = rect
+
+                num_lines = (len(rows_in_g) + cols - 1) // cols
+                if num_lines > 0:
+                    cur_y += num_lines * (card_h + sp) + 10
+        else:
+            for row in range(n_rows):
+                c = row % cols
+                r_line = row // cols
+                cx = start_x + c * (card_w + sp)
+                cy = cur_y + r_line * (card_h + sp)
+                rect = QRect(cx, cy, card_w, card_h)
+                self._card_layouts.append((row, rect))
+                self._row_to_rect[row] = rect
+            num_lines = (n_rows + cols - 1) // cols
+            if num_lines > 0:
+                cur_y += num_lines * (card_h + sp) + pad
+
+        self._total_doc_h = cur_y
+        bar = self.verticalScrollBar()
+        self._is_zoom_anchoring = True
+        try:
+            bar.setRange(0, max(0, self._total_doc_h - vp_h))
+            bar.setPageStep(vp_h)
+        finally:
+            self._is_zoom_anchoring = False
+        self.viewport().update()
+
+    def _clear_zoom_anchor(self):
+        self._zoom_anchor_row = -1
+        self._zoom_anchor_path = None
+        self._zoom_anchor_y_vp = None
+        self._zoom_anchor_is_selected = False
+        self._zoom_anchor_ts = 0.0
+
+    def _on_scrollbar_moved(self, _val: int):
+        if not self._is_zoom_anchoring:
+            self._clear_zoom_anchor()
+        self.viewport().update()
+
+    def _find_center_row(self) -> int:
+        vp_rect = self.viewport().rect()
+        if vp_rect.isEmpty() or not self._card_layouts:
+            return -1
+        sy = self.verticalScrollBar().value()
+        vp_cy = vp_rect.center().y() + sy
+        vp_cx = vp_rect.center().x()
+        best_r = -1
+        best_d = float("inf")
+        for row, dr in self._card_layouts:
+            d = math.hypot(dr.center().x() - vp_cx, dr.center().y() - vp_cy)
+            if d < best_d:
+                best_d = d
+                best_r = row
+        return best_r
+
+    def _is_row_near_anchor(self, row: int, ref_row: int) -> bool:
+        if row not in self._row_to_rect:
+            return False
+        vp_rect = self.viewport().rect()
+        sy = self.verticalScrollBar().value()
+        r_vp = self._row_to_rect[row].translated(0, -sy)
+        if not r_vp.intersects(vp_rect):
+            return False
+        ref_y = vp_rect.center().y()
+        if ref_row in self._row_to_rect:
+            ref_y = self._row_to_rect[ref_row].translated(0, -sy).center().y()
+        tol = max(self.base_card_width * 1.45, vp_rect.height() * 0.45)
+        return abs(r_vp.center().y() - ref_y) <= tol
+
+    def set_base_card_width(self, width: int):
+        new_w = max(130, min(420, width))
+        if new_w == self.base_card_width or self._model is None:
+            self._relayout()
+            return
+
+        now = time.monotonic()
+        is_cont = (now - self._zoom_anchor_ts) <= 0.45
+        cur_idx = self.currentIndex()
+        cur_row = cur_idx.row() if cur_idx.isValid() else -1
+
+        anchor_row = -1
+        is_sel_anchor = False
+        reuse_y = False
+
+        if is_cont and 0 <= self._zoom_anchor_row < self._model.rowCount():
+            p_chk, _ = self._model.get_item(self._zoom_anchor_row)
+            if p_chk == self._zoom_anchor_path and self._zoom_anchor_row in self._row_to_rect:
+                anchor_row = self._zoom_anchor_row
+                is_sel_anchor = self._zoom_anchor_is_selected
+                reuse_y = True
+                if not is_sel_anchor and cur_row >= 0 and self._is_row_near_anchor(cur_row, anchor_row):
+                    anchor_row = cur_row
+                    is_sel_anchor = True
+                    reuse_y = (cur_row == self._zoom_anchor_row)
+
+        if anchor_row < 0:
+            c_row = self._find_center_row()
+            if cur_row >= 0 and (c_row < 0 or self._is_row_near_anchor(cur_row, c_row)):
+                anchor_row = cur_row
+                is_sel_anchor = True
+            else:
+                anchor_row = c_row
+                is_sel_anchor = False
+
+        anchor_y_vp = None
+        if anchor_row >= 0 and anchor_row in self._row_to_rect:
+            if reuse_y and self._zoom_anchor_y_vp is not None:
+                anchor_y_vp = self._zoom_anchor_y_vp
+            else:
+                anchor_y_vp = self._row_to_rect[anchor_row].translated(0, -self.verticalScrollBar().value()).center().y()
+
+        self.base_card_width = new_w
+        self._relayout()
+
+        if anchor_row >= 0 and anchor_y_vp is not None and anchor_row in self._row_to_rect:
+            p_a, _ = self._model.get_item(anchor_row)
+            self._zoom_anchor_row = anchor_row
+            self._zoom_anchor_path = p_a
+            self._zoom_anchor_y_vp = anchor_y_vp
+            self._zoom_anchor_is_selected = is_sel_anchor
+            self._zoom_anchor_ts = time.monotonic()
+
+            new_r_vp = self._row_to_rect[anchor_row].translated(0, -self.verticalScrollBar().value())
+            bar = self.verticalScrollBar()
+            target_val = max(bar.minimum(), min(bar.maximum(), int(round(bar.value() + new_r_vp.center().y() - anchor_y_vp))))
+            self._is_zoom_anchoring = True
+            try:
+                bar.setValue(target_val)
+            finally:
+                self._is_zoom_anchoring = False
+            self.viewport().update()
+        else:
+            self._clear_zoom_anchor()
+
+    def _hit_test(self, vp_pos: QPoint):
+        doc_pos = vp_pos + QPoint(0, self.verticalScrollBar().value())
+        for g, hr in self._header_layouts:
+            if hr.contains(doc_pos):
+                return ("header", g, hr.translated(0, -self.verticalScrollBar().value()))
+        for row, cr in self._card_layouts:
+            if cr.contains(doc_pos):
+                return ("card", row, cr.translated(0, -self.verticalScrollBar().value()))
+        return (None, None, QRect())
+
+    def paintEvent(self, event):
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.Antialiasing)
+        vp_rect = self.viewport().rect()
+        painter.fillRect(vp_rect, QColor("#121214"))
+
+        if self._model is None:
+            return
+
+        sy = self.verticalScrollBar().value()
+        cur_row = self.currentIndex().row() if self.currentIndex().isValid() else -1
+
+        # 1. 绘制 Win11 风格可折叠分组标题行
+        for g, doc_hr in self._header_layouts:
+            hr = doc_hr.translated(0, -sy)
+            if not hr.intersects(vp_rect):
+                continue
+            gkey = g["key"]
+            is_collapsed = gkey in self.collapsed_groups
+            is_hover_h = (gkey == self._hover_header_key)
+            is_focus_h = (gkey == self._focused_header_key)
+
+            if is_focus_h:
+                painter.setBrush(QColor("#172536"))
+                painter.setPen(QPen(QColor("#0284c7"), 1.0))
+                painter.drawRoundedRect(hr.adjusted(0, 2, 0, -2), 5, 5)
+            elif is_hover_h:
+                painter.setBrush(QColor("#1c1c22"))
+                painter.setPen(Qt.NoPen)
+                painter.drawRoundedRect(hr.adjusted(0, 2, 0, -2), 5, 5)
+
+            # 展开/折叠箭头
+            painter.setPen(QColor("#a1a1aa"))
+            painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            arrow = "›" if is_collapsed else "⌄"
+            painter.drawText(QRect(hr.left() + 6, hr.top(), 20, hr.height()), Qt.AlignCenter, arrow)
+
+            tx = hr.left() + 28
+            col_hex = g.get("color", "")
+            if col_hex:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(col_hex))
+                painter.drawEllipse(tx, hr.center().y() - 5, 10, 10)
+                tx += 16
+
+            title_str = f"{g['title']} ({len(g.get('rows', []))})"
+            t_font = QFont("Microsoft YaHei UI", 11, QFont.Bold)
+            painter.setFont(t_font)
+            painter.setPen(QColor("#38bdf8") if is_focus_h else QColor("#f4f4f5"))
+            tw = QFontMetrics(t_font).horizontalAdvance(title_str)
+            painter.drawText(QRect(tx, hr.top(), tw + 8, hr.height()), Qt.AlignVCenter | Qt.AlignLeft, title_str)
+
+            line_x1 = tx + tw + 14
+            if line_x1 < hr.right() - 8:
+                painter.setPen(QPen(QColor("#27272f"), 1.0))
+                painter.drawLine(line_x1, hr.center().y(), hr.right() - 6, hr.center().y())
+
+        # 2. 只绘制可见区域内的卡片
+        for row, doc_cr in self._card_layouts:
+            cr = doc_cr.translated(0, -sy)
+            if not cr.intersects(vp_rect):
+                continue
+            opt = QStyleOptionViewItem()
+            opt.rect = cr
+            opt.state = QStyle.State_Enabled
+            if row == cur_row:
+                opt.state |= QStyle.State_Selected
+            if row == self._hover_row:
+                opt.state |= QStyle.State_MouseOver
+            idx = self._model.index(row, 0)
+            self.delegate.paint(painter, opt, idx)
+
+    def wheelEvent(self, event: QWheelEvent):
+        if event.modifiers() & Qt.ControlModifier:
+            delta = event.angleDelta().y()
+            step = 15 if delta > 0 else -15
+            self.sig_zoom_requested.emit(step)
+            event.accept()
+        else:
+            self._clear_zoom_anchor()
+            super().wheelEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent):
+        kind, val, _ = self._hit_test(event.pos())
+        new_hr = val["key"] if kind == "header" else None
+        new_row = val if kind == "card" else -1
+        if new_hr != self._hover_header_key or new_row != self._hover_row:
+            self._hover_header_key = new_hr
+            self._hover_row = new_row
+            self.viewport().setCursor(Qt.PointingHandCursor if kind == "header" else Qt.ArrowCursor)
+            self.viewport().update()
+
+    def leaveEvent(self, event):
+        if self._hover_header_key is not None or self._hover_row != -1:
+            self._hover_header_key = None
+            self._hover_row = -1
+            self.viewport().unsetCursor()
+            self.viewport().update()
+        super().leaveEvent(event)
+
+    def _toggle_group_collapsed(self, gkey: str):
+        if gkey in self.collapsed_groups:
+            self.collapsed_groups.remove(gkey)
+        else:
+            self.collapsed_groups.add(gkey)
+        self._relayout()
+
+    def expand_all_groups(self):
+        if self.collapsed_groups:
+            self.collapsed_groups.clear()
+            self._relayout()
+
+    def collapse_all_groups(self):
+        if not self.groups:
+            return
+        self.collapsed_groups = {g["key"] for g in self.groups}
+        self._relayout()
+
+    def _show_win11_context_menu(self, global_pos: QPoint, gkey: str | None, photo_path: str | None):
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #1c1c22; border: 1px solid #3f3f46; border-radius: 8px; padding: 6px; color: #f4f4f5; }"
+            "QMenu::item { padding: 6px 18px; border-radius: 4px; }"
+            "QMenu::item:selected { background-color: #0284c7; color: #ffffff; }"
+            "QMenu::separator { height: 1px; background: #2e2e36; margin: 4px 8px; }"
+        )
+        if photo_path:
+            act_tag = menu.addAction("🏷️ 编辑标签...\tE")
+            act_tag.triggered.connect(lambda: self.sig_tag_popup_requested.emit(photo_path, global_pos))
+
+            is_hidden = photo_path in self.delegate.hidden_set
+            pick_lbl = ("★ 精选此图" if is_hidden else "○ 取消精选") if self.cull_mode == "pick" else ("👁 恢复显示" if is_hidden else "✕ 隐藏此图")
+            act_mark = menu.addAction(pick_lbl)
+
+            def _toggle_mark():
+                if photo_path in self.delegate.hidden_set:
+                    self.delegate.hidden_set.remove(photo_path)
+                else:
+                    self.delegate.hidden_set.add(photo_path)
+                self.sig_selection_state_changed.emit()
+
+            act_mark.triggered.connect(_toggle_mark)
+
+            if not self.delegate.is_trash_view:
+                act_trash = menu.addAction("🗑️ 移入废片篓")
+                act_trash.triggered.connect(lambda: self.sig_card_badge_clicked.emit(photo_path, "remove"))
+            else:
+                act_rst = menu.addAction("↩️ 恢复到暗房")
+                act_rst.triggered.connect(lambda: self.sig_card_badge_clicked.emit(photo_path, "restore_from_trash"))
+
+            if self.groups:
+                menu.addSeparator()
+
+        if self.groups:
+            if gkey:
+                is_col = gkey in self.collapsed_groups
+                act_tog = menu.addAction(f"{'⊞ 展开组' if is_col else '⊟ 折叠组'}\t向左键")
+                act_tog.triggered.connect(lambda: self._toggle_group_collapsed(gkey))
+            act_exp_all = menu.addAction("⊞ 扩展所有组")
+            act_exp_all.triggered.connect(self.expand_all_groups)
+            act_col_all = menu.addAction("⊟ 折叠所有组")
+            act_col_all.triggered.connect(self.collapse_all_groups)
+
+        if not menu.isEmpty():
+            menu.exec(global_pos)
+
+    def mousePressEvent(self, event: QMouseEvent):
+        self.setFocus()
+        kind, val, card_vp_rect = self._hit_test(event.pos())
+
+        if event.button() == Qt.RightButton:
+            if kind == "card" and self._model is not None:
+                fp, _ = self._model.get_item(val)
+                if fp in self.delegate.burst_groups and len(self.delegate.burst_groups[fp]) > 1:
+                    self.sig_burst_right_clicked.emit(fp, card_vp_rect)
+                    event.accept()
+                    return
+                self.setCurrentIndex(self._model.index(val, 0))
+                self._show_win11_context_menu(event.globalPosition().toPoint(), self._row_to_group_key.get(val), fp)
+                event.accept()
+                return
+            elif kind == "header":
+                self._focused_header_key = val["key"]
+                self.viewport().update()
+                self._show_win11_context_menu(event.globalPosition().toPoint(), val["key"], None)
+                event.accept()
+                return
+            elif self.groups:
+                self._show_win11_context_menu(event.globalPosition().toPoint(), None, None)
+                event.accept()
+                return
+
+        if event.button() == Qt.LeftButton:
+            if kind == "header":
+                self._focused_header_key = val["key"]
+                self._toggle_group_collapsed(val["key"])
+                event.accept()
+                return
+
+            if kind == "card" and self._model is not None:
+                cur_row = val
+                file_path, _ = self._model.get_item(cur_row)
+                self._focused_header_key = None
+
+                if self.delegate.is_trash_view:
+                    rel_x = event.pos().x() - card_vp_rect.left()
+                    rel_y = event.pos().y() - card_vp_rect.top()
+                    if (rel_x >= card_vp_rect.width() - 65 and rel_y <= 36) or (event.modifiers() & Qt.ControlModifier):
+                        self.sig_card_badge_clicked.emit(file_path, "restore_from_trash")
+                        event.accept()
+                        return
+
+                if self.delegate.is_remove_mode and not self.delegate.is_trash_view:
+                    rset = self.delegate.remove_set
+                    if (event.modifiers() & Qt.ShiftModifier) and self.last_clicked_row != -1:
+                        start_r = min(self.last_clicked_row, cur_row)
+                        end_r = max(self.last_clicked_row, cur_row)
+                        for r in range(start_r, end_r + 1):
+                            p, _ = self._model.get_item(r)
+                            if p:
+                                rset.add(p)
+                    else:
+                        targets = self.delegate.burst_groups.get(file_path, [file_path])
+                        if file_path in rset:
+                            rset.difference_update(targets)
+                        else:
+                            rset.update(targets)
+                        self.last_clicked_row = cur_row
+                    self.sig_selection_state_changed.emit()
+                    self.viewport().update()
+                    event.accept()
+                    return
+
+                if not self.delegate.is_remove_mode and not self.delegate.is_trash_view:
+                    rel_x = event.pos().x() - card_vp_rect.left()
+                    rel_y = event.pos().y() - card_vp_rect.top()
+                    if (rel_x >= card_vp_rect.width() - 36) and rel_y <= 36:
+                        if file_path in self.delegate.hidden_set:
+                            self.delegate.hidden_set.remove(file_path)
+                        else:
+                            self.delegate.hidden_set.add(file_path)
+                        self.sig_selection_state_changed.emit()
+                        self.viewport().update()
+                        event.accept()
+                        return
+
+                self.last_clicked_row = cur_row
+                self.setCurrentIndex(self._model.index(cur_row, 0))
+                event.accept()
+                return
+
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() == Qt.LeftButton:
+            kind, val, _ = self._hit_test(event.pos())
+            if kind == "card" and self._model is not None:
+                self.doubleClicked.emit(self._model.index(val, 0))
+                event.accept()
+                return
+            elif kind == "header":
+                self._toggle_group_collapsed(val["key"])
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent):
+        key = event.key()
+        if self._model is None:
+            return
+
+        # 焦点停在 Win11 分组标题行时，严格匹配截图交互：← 折叠组，→ 展开组
+        if self._focused_header_key is not None and self.groups:
+            g_keys = [g["key"] for g in self.groups]
+            if self._focused_header_key in g_keys:
+                gi = g_keys.index(self._focused_header_key)
+                if key == Qt.Key_Left:
+                    if self._focused_header_key not in self.collapsed_groups:
+                        self.collapsed_groups.add(self._focused_header_key)
+                        self._relayout()
+                    event.accept()
+                    return
+                elif key in (Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+                    if self._focused_header_key in self.collapsed_groups:
+                        self.collapsed_groups.remove(self._focused_header_key)
+                        self._relayout()
+                    elif key == Qt.Key_Right and self.groups[gi].get("rows"):
+                        r0 = self.groups[gi]["rows"][0]
+                        self._focused_header_key = None
+                        idx0 = self._model.index(r0, 0)
+                        self.setCurrentIndex(idx0)
+                        self.scrollTo(idx0)
+                    event.accept()
+                    return
+                elif key == Qt.Key_Down:
+                    g = self.groups[gi]
+                    if g["key"] not in self.collapsed_groups and g.get("rows"):
+                        r0 = g["rows"][0]
+                        self._focused_header_key = None
+                        idx0 = self._model.index(r0, 0)
+                        self.setCurrentIndex(idx0)
+                        self.scrollTo(idx0)
+                    elif gi + 1 < len(self.groups):
+                        self._focused_header_key = self.groups[gi + 1]["key"]
+                        self.viewport().update()
+                    event.accept()
+                    return
+                elif key == Qt.Key_Up:
+                    if gi > 0:
+                        self._focused_header_key = self.groups[gi - 1]["key"]
+                        self.viewport().update()
+                    event.accept()
+                    return
+
+        cur_idx = self.currentIndex()
+        cur_row = cur_idx.row() if cur_idx.isValid() else -1
+
+        if key == Qt.Key_E and cur_row >= 0 and not self.delegate.is_trash_view:
+            fp, _ = self._model.get_item(cur_row)
+            vr = self.visualRect(cur_idx)
+            gpos = self.viewport().mapToGlobal(vr.bottomLeft() if vr.isValid() else self.viewport().rect().center())
+            self.sig_tag_popup_requested.emit(fp, gpos)
+            event.accept()
+            return
+
+        if key in (Qt.Key_Return, Qt.Key_Enter) and cur_row >= 0:
+            self.doubleClicked.emit(cur_idx)
+            event.accept()
+            return
+
+        # Ctrl+← 折叠所在分组，Ctrl+→ 展开
+        if (event.modifiers() & Qt.ControlModifier) and cur_row >= 0 and self.groups:
+            gk = self._row_to_group_key.get(cur_row)
+            if gk:
+                if key == Qt.Key_Left:
+                    self.collapsed_groups.add(gk)
+                    self._focused_header_key = gk
+                    self._relayout()
+                    event.accept()
+                    return
+                elif key == Qt.Key_Right and gk in self.collapsed_groups:
+                    self.collapsed_groups.remove(gk)
+                    self._relayout()
+                    event.accept()
+                    return
+
+        # 方向键在可见卡片之间顺滑漫游
+        if key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self._card_layouts:
+            vis_rows = [r for r, _ in self._card_layouts]
+            if cur_row not in self._row_to_rect:
+                nxt = vis_rows[0]
+            else:
+                pos_in_vis = vis_rows.index(cur_row)
+                if key == Qt.Key_Left:
+                    nxt = vis_rows[max(0, pos_in_vis - 1)]
+                elif key == Qt.Key_Right:
+                    nxt = vis_rows[min(len(vis_rows) - 1, pos_in_vis + 1)]
+                else:
+                    cur_c = self._row_to_rect[cur_row].center()
+                    dir_y = -1 if key == Qt.Key_Up else 1
+                    cands = [
+                        (r, rect) for r, rect in self._card_layouts
+                        if (rect.center().y() - cur_c.y()) * dir_y > 10
+                    ]
+                    if cands:
+                        # 找最近的一排里横向距离最近的卡片
+                        target_y = min(cands, key=lambda x: abs(x[1].center().y() - cur_c.y()))[1].center().y()
+                        same_band = [x for x in cands if abs(x[1].center().y() - target_y) < 12]
+                        nxt = min(same_band, key=lambda x: abs(x[1].center().x() - cur_c.x()))[0]
+                    else:
+                        nxt = cur_row
+            n_idx = self._model.index(nxt, 0)
+            self.setCurrentIndex(n_idx)
+            self.scrollTo(n_idx)
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
+
 
 # ==============================================================================
 # P0.3 极客暗房工坊组件
@@ -8381,9 +11544,21 @@ class DarkroomPageWidget(QWidget):
         self.model = PhotoListModel()
         self.p02_source_dir = ""
         self.export_worker = None
+        self._dark_burst_gen_id = 0
+        self._dark_burst_worker = None
+        self._dark_burst_dlg = None
+        self._retired_dark_burst_workers = set()
+        self.tag_defs: list[dict] = []       # [{"name": str, "color": str}]，顺序即权重优先级
+        self.photo_tags: dict[str, list[str]] = {}
+        self.dark_sort_mode = "default"      # "default" | "tag" | "picked" | "unpicked"
 
         settings = QSettings("AnicropGeeks", "AnicropStudio")
         self.cull_mode = settings.value("darkroom_cull_mode", "reject")
+        self._load_tag_defs_from_settings()
+
+        # 缩略图 ↔ 全图共享元素过渡
+        self._viewer_opened_from_thumbnail = False
+        self._photo_zoom_transition = None
 
         self._init_ui()
 
@@ -8397,6 +11572,7 @@ class DarkroomPageWidget(QWidget):
         # 1. 大图检视器预先实例化（供顶部面板挂载控件）
         self.photo_viewer = SinglePhotoViewer(self, is_darkroom=True, cull_mode=self.cull_mode)
         self.photo_viewer.sig_back_to_gallery.connect(self._on_viewer_back)
+        self.photo_viewer.sig_async_photo_ready.connect(self._on_darkroom_async_photo_ready)
         self.photo_viewer.sig_toggle_cinema_fullscreen.connect(self.sig_toggle_cinema_fullscreen)
         self.photo_viewer.sig_toggle_mark_requested.connect(self._on_viewer_toggle_hide)
         self.photo_viewer.sig_filter_mode_toggled.connect(self._on_viewer_filter_mode_toggled)
@@ -8405,6 +11581,8 @@ class DarkroomPageWidget(QWidget):
         self.photo_viewer.sig_restore_trash_requested.connect(self._on_viewer_restore_trash)
         self.photo_viewer.sig_delete_perm_requested.connect(self._on_viewer_delete_perm)
         self.photo_viewer.sig_throw_trash_requested.connect(self._on_viewer_throw_trash)
+        self.photo_viewer.sig_tag_popup_requested.connect(self._on_viewer_tag_popup_requested)
+        self.photo_viewer.sig_photo_changed.connect(self._sync_viewer_tag_badge)
 
         # 2. 暗房独立全宽顶部面板（支持画廊/大图双模式平滑切换）
         self.header_widget = QFrame()
@@ -8449,11 +11627,35 @@ class DarkroomPageWidget(QWidget):
         self.btn_remove_mode = QPushButton("🗑️ 批量移入废片篓")
         self.btn_burst_group = QPushButton("📦 连拍分组")
         self.btn_burst_group.setCheckable(True)
-        self.btn_burst_group.setChecked(True)
-        self.btn_burst_group.setToolTip("开启后按快门连拍自动聚类叠放；右击堆叠卡片炸开铺满屏幕；好片挑选/废片剔除时自动跑出连拍堆！")
+        self.btn_burst_group.setChecked(False)
+        self.btn_burst_group.setToolTip("默认关闭；仅在手动开启后按快门连拍聚类叠放，右击堆叠卡片可炸开铺满屏幕")
         self.btn_burst_group.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:checked { background-color: #0c4a6e; border-color: #38bdf8; color: #38bdf8; } QPushButton:hover { background-color: #3f3f46; }")
-        self.btn_burst_group.toggled.connect(self._refresh_darkroom_view)
+        self.btn_burst_group.toggled.connect(self._on_burst_group_toggled)
         b_layout.addWidget(self.btn_burst_group)
+
+        self.btn_tag_mode = QPushButton("🏷️ 标签分类")
+        self.btn_tag_mode.setCheckable(True)
+        self.btn_tag_mode.setChecked(False)
+        self.btn_tag_mode.setToolTip("默认关闭；高出片率时点亮按自定义标签 Win11 折叠分组，选中图或大图按 E 随时打标")
+        self.btn_tag_mode.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; } QPushButton:checked { background-color: #0c4a6e; border-color: #38bdf8; color: #38bdf8; } QPushButton:hover { background-color: #3f3f46; }")
+        self.btn_tag_mode.toggled.connect(self._on_tag_mode_toggled)
+        b_layout.addWidget(self.btn_tag_mode)
+
+        self.combo_dark_sort = QComboBox()
+        self.combo_dark_sort.setMinimumWidth(116)
+        self.combo_dark_sort.addItem("排序: 默认", "default")
+        self.combo_dark_sort.addItem("🏷️ 按标签分组", "tag")
+        self.combo_dark_sort.addItem("★ 已选择优先", "picked")
+        self.combo_dark_sort.addItem("○ 未选择优先", "unpicked")
+        self.combo_dark_sort.currentIndexChanged.connect(self._on_dark_sort_changed)
+        b_layout.addWidget(self.combo_dark_sort)
+
+        self.btn_manage_tags = QPushButton("⚙️ 管理标签")
+        self.btn_manage_tags.setVisible(False)
+        self.btn_manage_tags.setStyleSheet("QPushButton { background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px; padding: 4px 10px; font-weight: bold; color: #e4e4e7; } QPushButton:hover { border-color: #38bdf8; color: #38bdf8; }")
+        self.btn_manage_tags.clicked.connect(self._on_manage_tags_clicked)
+        b_layout.addWidget(self.btn_manage_tags)
+
         self.btn_remove_mode.setStyleSheet("font-weight: bold; padding: 4px 10px;")
         self.btn_remove_mode.clicked.connect(self._toggle_remove_mode)
         b_layout.addWidget(self.btn_remove_mode)
@@ -8463,6 +11665,12 @@ class DarkroomPageWidget(QWidget):
         self.btn_toggle_trash.setStyleSheet("QPushButton { background-color: #18181c; border: 1px solid #3f3f46; border-radius: 4px; font-weight: bold; padding: 4px 12px; color: #a1a1aa; } QPushButton:hover { border-color: #ef4444; color: #f87171; }")
         self.btn_toggle_trash.clicked.connect(self._toggle_trash_view)
         b_layout.addWidget(self.btn_toggle_trash)
+
+        self.btn_clear_entire_darkroom = QPushButton("🧨 一键清空暗房")
+        self.btn_clear_entire_darkroom.setStyleSheet("QPushButton { background-color: #18181c; border: 1px solid #7f1d1d; border-radius: 4px; font-weight: bold; padding: 4px 10px; color: #f87171; } QPushButton:hover { background-color: #7f1d1d; color: #ffffff; }")
+        self.btn_clear_entire_darkroom.setToolTip("彻底清空暗房中的所有照片以及废片篓中的全部记录（不影响硬盘原始文件）")
+        self.btn_clear_entire_darkroom.clicked.connect(self._on_clear_entire_darkroom_clicked)
+        b_layout.addWidget(self.btn_clear_entire_darkroom)
 
         # 废片篓视图专属动作按钮
         self.btn_restore_all_trash = QPushButton("↩️ 全部恢复到暗房")
@@ -8521,6 +11729,7 @@ class DarkroomPageWidget(QWidget):
         tool_capsule_l.addWidget(self.photo_viewer.btn_compare_sync)
         tool_capsule_l.addWidget(self.photo_viewer.btn_grid_toggle)
         tool_capsule_l.addWidget(self.photo_viewer.btn_crop_toggle)
+        tool_capsule_l.addWidget(self.photo_viewer.btn_crop_preview)
         tool_capsule_l.addWidget(self.photo_viewer.combo_crop_ratio)
         tool_capsule_l.addWidget(self.photo_viewer.lbl_crop_live_ratio)
         tool_capsule_l.addWidget(self.photo_viewer.lbl_target_badge)
@@ -8534,7 +11743,7 @@ class DarkroomPageWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self.gallery = AdvancedGalleryView(self, is_darkroom=True, cull_mode=self.cull_mode)
+        self.gallery = DarkroomGroupedGalleryView(self, cull_mode=self.cull_mode)
         self.gallery.setModel(self.model)
         self.gallery.doubleClicked.connect(self._on_item_double_clicked)
         self.gallery.selectionModel().currentChanged.connect(self._on_current_changed)
@@ -8542,6 +11751,8 @@ class DarkroomPageWidget(QWidget):
         self.gallery.sig_selection_state_changed.connect(self._refresh_darkroom_view)
         self.gallery.sig_card_badge_clicked.connect(self._on_badge_clicked)
         self.gallery.sig_burst_right_clicked.connect(self._on_darkroom_burst_right_clicked)
+        self.gallery.sig_tag_popup_requested.connect(self._open_tag_popup_for_photo)
+        self._sync_delegate_tags()
         layout.addWidget(self.gallery, stretch=1)
 
         bottom_bar = QFrame()
@@ -8564,6 +11775,13 @@ class DarkroomPageWidget(QWidget):
         bot_layout.addWidget(lbl_hint)
 
         bot_layout.addStretch()
+
+        self.btn_trash_unpicked = QPushButton("🗑️ 未选中图片全部移入废片篓")
+        self.btn_trash_unpicked.setStyleSheet("QPushButton { background-color: #7f1d1d; border: 1px solid #ef4444; color: #ffffff; font-weight: bold; font-size: 12px; border-radius: 6px; padding: 6px 16px; } QPushButton:hover { background-color: #991b1b; }")
+        self.btn_trash_unpicked.setToolTip("将当前所有未被选中的照片（灰暗状态）一键全部扔进废片篓")
+        self.btn_trash_unpicked.setVisible(False)
+        self.btn_trash_unpicked.clicked.connect(self._on_trash_all_unpicked_clicked)
+        bot_layout.addWidget(self.btn_trash_unpicked)
 
         self.btn_export = QPushButton("📤 一键导出交付 (自动生成三大件)")
         self.btn_export.setStyleSheet("QPushButton { background-color: #0284c7; color: white; font-weight: bold; font-size: 13px; border: none; border-radius: 6px; padding: 6px 20px; } QPushButton:hover { background-color: #0369a1; }")
@@ -8589,14 +11807,55 @@ class DarkroomPageWidget(QWidget):
 
         root_layout.addWidget(self.stack)
 
+    def _cancel_darkroom_burst_worker(self):
+        self._dark_burst_gen_id += 1
+        old_w = self._dark_burst_worker
+        self._dark_burst_worker = None
+        if old_w is not None and old_w.isRunning():
+            self._retired_dark_burst_workers.add(old_w)
+            old_w.finished.connect(lambda w=old_w: self._retired_dark_burst_workers.discard(w))
+            old_w.cancel()
+
+        old_dlg = self._dark_burst_dlg
+        self._dark_burst_dlg = None
+        if old_dlg is not None:
+            try:
+                old_dlg.close()
+            except Exception:
+                pass
+
+        win = self.window()
+        if hasattr(win, "indicator") and win.indicator:
+            win.indicator.set_busy(False)
+            win.indicator.set_progress(0.0)
+
+    def _on_burst_group_toggled(self, checked: bool):
+        if not checked:
+            self._cancel_darkroom_burst_worker()
+            self.gallery.delegate.burst_groups = {}
+        self._refresh_darkroom_view()
+
     def load_from_gallery(self, selected_paths: list, thumb_cache: dict, source_dir: str):
+        self._cancel_darkroom_burst_worker()
+        self.btn_burst_group.blockSignals(True)
+        self.btn_burst_group.setChecked(False)
+        self.btn_burst_group.blockSignals(False)
+        self.gallery.delegate.burst_groups = {}
+
         existing_set = set(self.all_darkroom_photos)
         new_photos = [p for p in selected_paths if p not in existing_set]
         self.all_darkroom_photos = list(self.all_darkroom_photos) + new_photos
         self.p02_source_dir = source_dir
         self.gallery.delegate.thumb_cache.update(thumb_cache)
+        win = self.window()
+        album_ratings = win.page_album.ratings if (win is not None and hasattr(win, "page_album")) else {}
         for p in new_photos:
-            self.gallery.delegate.ratings[p] = parse_photo_rating(p)
+            if p in album_ratings:
+                self.gallery.delegate.ratings[p] = album_ratings[p]
+            elif not is_raw_file(p):
+                self.gallery.delegate.ratings[p] = parse_photo_rating(p)
+            else:
+                self.gallery.delegate.ratings[p] = 0
             if self.cull_mode == "pick":
                 self.gallery.delegate.hidden_set.add(p)
 
@@ -8611,6 +11870,8 @@ class DarkroomPageWidget(QWidget):
             self.btn_back_to_album.setVisible(False)
             self.btn_remove_mode.setVisible(False)
             self.cb_show_hidden.setVisible(False)
+            if hasattr(self, "btn_trash_unpicked"):
+                self.btn_trash_unpicked.setVisible(False)
             self.btn_restore_all_trash.setVisible(len(self.trash_photos) > 0)
             self.btn_clear_darkroom.setVisible(len(self.trash_photos) > 0)
             self.btn_clear_darkroom.setText("🧨 彻底清空废片篓")
@@ -8635,15 +11896,57 @@ class DarkroomPageWidget(QWidget):
             delegate.remove_set.clear()
             self.btn_remove_mode.setText("✕ 确认丢入废片篓")
             self.btn_remove_mode.setStyleSheet("background-color: #7f1d1d; color: white; font-weight: bold; padding: 4px 10px;")
+            if hasattr(self, "btn_trash_unpicked"):
+                self.btn_trash_unpicked.setVisible(not self.is_viewing_trash)
         else:
             self.btn_remove_mode.setText("🗑️ 批量移入废片篓")
             self.btn_remove_mode.setStyleSheet("font-weight: bold; padding: 4px 10px;")
+            if hasattr(self, "btn_trash_unpicked"):
+                self.btn_trash_unpicked.setVisible(False)
             if delegate.remove_set:
                 doomed = list(delegate.remove_set)
                 self._throw_to_trash(doomed)
                 delegate.remove_set.clear()
                 self.gallery.last_clicked_row = -1
         self.gallery.viewport().update()
+
+    def _on_trash_all_unpicked_clicked(self):
+        delegate = self.gallery.delegate
+        unpicked = [p for p in self.all_darkroom_photos if p in delegate.hidden_set]
+        if not unpicked:
+            QMessageBox.information(self, "提示", "当前没有未选中的照片！")
+            return
+        ret = QMessageBox.question(
+            self, "确认全部移入废片篓",
+            f"当前暗房共有 {len(unpicked)} 张未选中的照片（灰暗状态）。\n\n确认将它们全部移入废片篓？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if ret == QMessageBox.Yes:
+            self._throw_to_trash(unpicked)
+            if delegate.is_remove_mode:
+                self._toggle_remove_mode()
+
+    def _on_clear_entire_darkroom_clicked(self):
+        tot_all = len(self.all_darkroom_photos)
+        tot_trash = len(self.trash_photos)
+        if tot_all == 0 and tot_trash == 0:
+            QMessageBox.information(self, "提示", "暗房与废片篓当前为空，无需清空。")
+            return
+        ret = QMessageBox.question(
+            self, "确认一键清空暗房",
+            f"将彻底清空当前暗房全部记录：\n"
+            f"• 暗房选片区: {tot_all} 张照片\n"
+            f"• 废片篓回收区: {tot_trash} 张废片\n"
+            f"（不会删除硬盘上的原始文件）\n\n确认全部清空？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
+        if ret == QMessageBox.Yes:
+            self.trash_photos.clear()
+            self._clear_darkroom_all()
+            if self.is_viewing_trash:
+                self._toggle_trash_view()
+            else:
+                self._refresh_darkroom_view()
 
     def _throw_to_trash(self, photo_paths: list):
         """将照片移出暗房，收入废片篓"""
@@ -8752,9 +12055,12 @@ class DarkroomPageWidget(QWidget):
             else:
                 self.btn_toggle_trash.setStyleSheet("QPushButton { background-color: #18181c; border: 1px solid #3f3f46; border-radius: 4px; font-weight: bold; padding: 4px 12px; color: #a1a1aa; } QPushButton:hover { border-color: #ef4444; color: #f87171; }")
 
+        self._sync_delegate_tags()
+
         # 核心：根据当前是选片区还是废片篓，渲染对应列表
         if self.is_viewing_trash:
             self.visible_photos = list(self.trash_photos)
+            self.gallery.set_groups([])
             self.model.set_photos(self.visible_photos)
             self.lbl_dark_stats.setText(f"🗑️ 暗房废片篓: 共 {trash_cnt} 张废片 (点击「↩ 恢复」可捞回暗房)")
             self.btn_restore_all_trash.setVisible(trash_cnt > 0)
@@ -8779,9 +12085,10 @@ class DarkroomPageWidget(QWidget):
                 display_photos = active_pool
                 delegate.burst_groups = {}
 
+            display_photos, group_defs = self._build_darkroom_sorted_groups(display_photos)
             self.visible_photos = display_photos
-
             self.model.set_photos(self.visible_photos)
+            self.gallery.set_groups(group_defs)
             total_count = len(self.all_darkroom_photos)
             hidden_count = len(delegate.hidden_set)
             active_count = total_count - hidden_count
@@ -8805,10 +12112,8 @@ class DarkroomPageWidget(QWidget):
         self._save_session()
 
     def _start_darkroom_burst_async(self, active_pool: list):
-        old_w = getattr(self, "_dark_burst_worker", None)
-        if old_w is not None and old_w.isRunning():
-            old_w.cancel()
-            old_w.wait(200)
+        self._cancel_darkroom_burst_worker()
+        cur_gen = self._dark_burst_gen_id
 
         delegate = self.gallery.delegate
         qimg_cache = {}
@@ -8853,17 +12158,35 @@ class DarkroomPageWidget(QWidget):
             cull_mode=self.cull_mode,
         )
         self._dark_burst_worker = worker
-        btn_cancel.clicked.connect(lambda: (worker.cancel(), dlg.close()))
+        self._dark_burst_dlg = dlg
 
-        def _on_prog(cur: int, tot: int, msg: str):
+        def _abort_by_user():
+            self.btn_burst_group.blockSignals(True)
+            self.btn_burst_group.setChecked(False)
+            self.btn_burst_group.blockSignals(False)
+            delegate.burst_groups = {}
+            self._cancel_darkroom_burst_worker()
+
+        btn_cancel.clicked.connect(_abort_by_user)
+        dlg.rejected.connect(_abort_by_user)
+
+        def _on_prog(cur: int, tot: int, msg: str, gid=cur_gen):
+            if gid != self._dark_burst_gen_id:
+                return
             pct = int((cur / tot) * 100) if tot > 0 else 100
             pbar.setValue(pct)
             lbl_st.setText(msg)
             if hasattr(win, "indicator") and win.indicator:
                 win.indicator.set_progress(cur / float(max(1, tot)))
 
-        def _on_done(display_covers: list, burst_map: dict, canceled: bool):
-            dlg.close()
+        def _on_done(display_covers: list, burst_map: dict, canceled: bool, gid=cur_gen, w=worker):
+            if self._dark_burst_worker is w:
+                self._dark_burst_worker = None
+            if gid != self._dark_burst_gen_id:
+                return
+            if self._dark_burst_dlg is dlg:
+                self._dark_burst_dlg = None
+                dlg.close()
             if hasattr(win, "indicator") and win.indicator:
                 win.indicator.set_busy(False)
                 win.indicator.set_progress(0.0)
@@ -8871,6 +12194,7 @@ class DarkroomPageWidget(QWidget):
                 self.btn_burst_group.blockSignals(True)
                 self.btn_burst_group.setChecked(False)
                 self.btn_burst_group.blockSignals(False)
+                delegate.burst_groups = {}
                 return
             if self.btn_burst_group.isChecked() and not self.is_viewing_trash:
                 delegate.burst_groups = burst_map
@@ -8885,6 +12209,7 @@ class DarkroomPageWidget(QWidget):
 
     def _clear_darkroom_all(self):
         self.all_darkroom_photos.clear()
+        self.photo_tags.clear()
         self.gallery.delegate.hidden_set.clear()
         self.gallery.delegate.selected_set.clear()
         self.gallery.delegate.remove_set.clear()
@@ -8893,6 +12218,7 @@ class DarkroomPageWidget(QWidget):
         settings.remove("darkroom_photos")
         settings.remove("darkroom_hidden")
         settings.remove("darkroom_source_dir")
+        settings.remove("darkroom_photo_tags")
         try:
             restore_cache = get_app_cache_root() / "_darkroom_restore"
             if restore_cache.exists():
@@ -8932,12 +12258,197 @@ class DarkroomPageWidget(QWidget):
                     self._clear_darkroom_all()
         return super().eventFilter(obj, event)
 
+    def _load_tag_defs_from_settings(self):
+        st = QSettings("AnicropGeeks", "AnicropStudio")
+        raw = str(st.value("darkroom_tag_defs", "") or "")
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    self.tag_defs = [
+                        {"name": str(d["name"]), "color": str(d.get("color", "#38bdf8"))}
+                        for d in data if isinstance(d, dict) and str(d.get("name", "")).strip()
+                    ]
+                    return
+            except Exception:
+                pass
+        self.tag_defs = []
+
+    def _save_tag_defs_to_settings(self):
+        st = QSettings("AnicropGeeks", "AnicropStudio")
+        st.setValue("darkroom_tag_defs", json.dumps(self.tag_defs, ensure_ascii=False))
+
+    def _sync_delegate_tags(self):
+        d = self.gallery.delegate
+        d.darkroom_tags = self.photo_tags
+        d.darkroom_tag_colors = {td["name"]: td["color"] for td in self.tag_defs}
+        d.darkroom_tag_order = [td["name"] for td in self.tag_defs]
+
+    def _on_tag_mode_toggled(self, checked: bool):
+        self.btn_manage_tags.setVisible(checked)
+        self.combo_dark_sort.blockSignals(True)
+        if checked:
+            idx = self.combo_dark_sort.findData("tag")
+            if idx >= 0:
+                self.combo_dark_sort.setCurrentIndex(idx)
+            self.dark_sort_mode = "tag"
+        else:
+            if self.dark_sort_mode == "tag":
+                idx = self.combo_dark_sort.findData("default")
+                if idx >= 0:
+                    self.combo_dark_sort.setCurrentIndex(idx)
+                self.dark_sort_mode = "default"
+        self.combo_dark_sort.blockSignals(False)
+        self._refresh_darkroom_view()
+
+    def _on_dark_sort_changed(self):
+        mode = self.combo_dark_sort.currentData() or "default"
+        self.dark_sort_mode = mode
+        is_tag = (mode == "tag")
+        self.btn_tag_mode.blockSignals(True)
+        self.btn_tag_mode.setChecked(is_tag)
+        self.btn_tag_mode.blockSignals(False)
+        self.btn_manage_tags.setVisible(is_tag)
+        # 切换排序模式时清空已折叠记录，确保新分组全部默认展开展现
+        self.gallery.collapsed_groups.clear()
+        self._refresh_darkroom_view()
+        self.gallery.verticalScrollBar().setValue(0)
+
+    def _build_darkroom_sorted_groups(self, photos: list[str]) -> tuple[list[str], list[dict]]:
+        mode = self.dark_sort_mode
+        if not photos:
+            return photos, []
+
+        hidden_set = self.gallery.delegate.hidden_set
+
+        # 默认模式：不产生分组，原序直接展示
+        if mode == "default":
+            return photos, []
+
+        ordered = []
+        groups = []
+
+        # 1. 已选择优先 / 未选择优先
+        if mode in ("picked", "unpicked"):
+            picked_list = [p for p in photos if p not in hidden_set]
+            unpicked_list = [p for p in photos if p in hidden_set]
+
+            if mode == "picked":
+                plan = [("picked", "★ 已选择", "#facc15", picked_list),
+                        ("unpicked", "○ 未选择", "#71717a", unpicked_list)]
+            else:
+                plan = [("unpicked", "○ 未选择", "#38bdf8", unpicked_list),
+                        ("picked", "★ 已选择", "#facc15", picked_list)]
+
+            for k, title, col, plist in plan:
+                if plist:
+                    start_row = len(ordered)
+                    ordered.extend(plist)
+                    end_row = len(ordered)
+                    groups.append({
+                        "key": k,
+                        "title": title,
+                        "color": col,
+                        "rows": list(range(start_row, end_row))
+                    })
+            return ordered, groups
+
+        # 2. 按标签分组 (严格按 tag_defs 权重从最高 #1 到最后，末尾未打标)
+        if mode == "tag":
+            order_idx = {td["name"]: i for i, td in enumerate(self.tag_defs)}
+            color_map = {td["name"]: td["color"] for td in self.tag_defs}
+            buckets: dict[str, list[str]] = {}
+
+            for p in photos:
+                # 获取该照片的所有有效标签
+                t_list = [t for t in self.photo_tags.get(p, []) if t in order_idx]
+                if t_list:
+                    # 谁权重最高（index 越小权重越高），归到谁的名下
+                    primary_tag = min(t_list, key=lambda x: order_idx[x])
+                else:
+                    primary_tag = "__UNTAGGED__"
+                buckets.setdefault(primary_tag, []).append(p)
+
+            # 按标签权重顺次倒出照片（组内严格死守原始进暗房顺序，打亮打暗绝不跳动换位）
+            for td in self.tag_defs:
+                tname = td["name"]
+                if tname in buckets and buckets[tname]:
+                    items = buckets[tname]
+                    start_row = len(ordered)
+                    ordered.extend(items)
+                    end_row = len(ordered)
+                    groups.append({
+                        "key": f"tag_{tname}",
+                        "title": tname,
+                        "color": color_map.get(tname, "#38bdf8"),
+                        "rows": list(range(start_row, end_row))
+                    })
+
+            # 未打标签的图作为最后一组（同样死守原始进暗房顺序）
+            if "__UNTAGGED__" in buckets and buckets["__UNTAGGED__"]:
+                items = buckets["__UNTAGGED__"]
+                start_row = len(ordered)
+                ordered.extend(items)
+                end_row = len(ordered)
+                groups.append({
+                    "key": "tag_untagged",
+                    "title": "未打标签",
+                    "color": "#52525b",
+                    "rows": list(range(start_row, end_row))
+                })
+
+            return ordered, groups
+
+        return photos, []
+
+    def _on_manage_tags_clicked(self):
+        anchor = self.btn_manage_tags.mapToGlobal(QPoint(0, self.btn_manage_tags.height()))
+        self._show_tag_popup([], anchor)
+
+    def _open_tag_popup_for_photo(self, photo_path: str, global_pos: QPoint):
+        if not photo_path:
+            return
+        self._show_tag_popup([photo_path], global_pos)
+
+    def _on_viewer_tag_popup_requested(self, photo_path: str):
+        if not photo_path:
+            return
+        btn = self.photo_viewer.btn_tag_popup
+        anchor = btn.mapToGlobal(QPoint(btn.width() // 2, -260))
+        self._show_tag_popup([photo_path], anchor, return_focus_widget=self.photo_viewer)
+
+    def _show_tag_popup(self, target_photos: list[str], anchor_global: QPoint, return_focus_widget=None):
+        dlg = DarkroomTagPopup(
+            self,
+            target_photos=target_photos,
+            tag_defs=self.tag_defs,
+            photo_tags=self.photo_tags,
+            all_darkroom_photos=self.all_darkroom_photos,
+            anchor_global=anchor_global,
+        )
+
+        def _on_changed():
+            self._save_tag_defs_to_settings()
+            self._sync_delegate_tags()
+            if self.stack.currentIndex() == 1:
+                cur_p = self.photo_viewer.get_active_path()
+                self.photo_viewer.update_tag_badge(self.photo_tags.get(cur_p, []))
+            self._refresh_darkroom_view()
+
+        dlg.sig_tags_changed.connect(_on_changed)
+        dlg.exec()
+        if return_focus_widget is not None:
+            return_focus_widget.setFocus()
+        else:
+            self.gallery.setFocus()
+
     def _save_session(self):
         settings = QSettings("AnicropGeeks", "AnicropStudio")
         settings.setValue("darkroom_photos", self.all_darkroom_photos)
         settings.setValue("darkroom_trash", self.trash_photos)  # 记忆废片篓
         settings.setValue("darkroom_hidden", list(self.gallery.delegate.hidden_set))
         settings.setValue("darkroom_source_dir", self.p02_source_dir)
+        settings.setValue("darkroom_photo_tags", json.dumps(self.photo_tags, ensure_ascii=False))
 
     def restore_session(self):
         settings = QSettings("AnicropGeeks", "AnicropStudio")
@@ -8953,6 +12464,20 @@ class DarkroomPageWidget(QWidget):
         self.trash_photos = settings.value("darkroom_trash", []) or []
         self.trash_photos = [p for p in self.trash_photos if Path(p).exists()]
         self.p02_source_dir = settings.value("darkroom_source_dir", "")
+
+        raw_pt = str(settings.value("darkroom_photo_tags", "") or "")
+        if raw_pt:
+            try:
+                loaded_pt = json.loads(raw_pt)
+                if isinstance(loaded_pt, dict):
+                    valid_set = set(photos) | set(self.trash_photos)
+                    self.photo_tags = {
+                        k: [str(t) for t in v]
+                        for k, v in loaded_pt.items()
+                        if k in valid_set and isinstance(v, list) and v
+                    }
+            except Exception:
+                self.photo_tags = {}
         keep = set(photos)
         self.gallery.delegate.hidden_set = {p for p in hidden if p in keep}
         if not getattr(self, "_exit_filter_installed", False):
@@ -8960,20 +12485,30 @@ class DarkroomPageWidget(QWidget):
             if win is not None and win is not self:
                 win.installEventFilter(self)
                 self._exit_filter_installed = True
-        self.gallery.delegate.ratings = {p: parse_photo_rating(p) for p in photos}
+        self.gallery.delegate.ratings = {p: (0 if is_raw_file(p) else parse_photo_rating(p)) for p in photos}
         self._refresh_darkroom_view()
 
         cache_dir = get_app_cache_root() / "_darkroom_restore"
         cache_dir.mkdir(parents=True, exist_ok=True)
         pool = QThreadPool.globalInstance()
         for p_str in photos:
-            task = ThumbnailTask(p_str, cache_dir)
+            task = ThumbnailTask(p_str, cache_dir, skip_meta=(not is_raw_file(p_str)))
             task.setAutoDelete(False)
             self._restore_tasks = getattr(self, "_restore_tasks", set())
             self._restore_tasks.add(task)
             task.signals.loaded.connect(self._on_restore_thumb)
+            task.signals.meta_loaded.connect(self._on_restore_meta)
             task.signals.task_done.connect(lambda p, t=task: QTimer.singleShot(200, lambda: self._restore_tasks.discard(t)))
             pool.start(task)
+
+    def _on_restore_meta(self, file_path: str, rating: int):
+        self.gallery.delegate.ratings[file_path] = rating
+        if not getattr(self, "_restore_repaint_timer", None):
+            self._restore_repaint_timer = QTimer(self)
+            self._restore_repaint_timer.setSingleShot(True)
+            self._restore_repaint_timer.setInterval(80)
+            self._restore_repaint_timer.timeout.connect(self.gallery.viewport().update)
+        self._restore_repaint_timer.start()
 
     def _on_restore_thumb(self, file_path: str, qimage: QImage):
         self.gallery.delegate.thumb_cache[file_path] = QPixmap.fromImage(qimage)
@@ -9003,65 +12538,224 @@ class DarkroomPageWidget(QWidget):
                 path = self.visible_photos[row]
                 self.sig_selection_changed.emit(path, row, len(self.visible_photos))
 
+    def _sync_viewer_tag_badge(self, file_path: str, _idx: int = 0, _tot: int = 0):
+        if hasattr(self, "photo_viewer"):
+            self.photo_viewer.update_tag_badge(self.photo_tags.get(file_path, []))
+
+    def _ensure_photo_zoom_transition(self):
+        host = self.window()
+        ov = getattr(self, "_photo_zoom_transition", None)
+        if ov is None or ov.parentWidget() is not host:
+            ov = PhotoZoomTransition(host)
+            self._photo_zoom_transition = ov
+        return ov
+
+    def _is_photo_zoom_transition_running(self) -> bool:
+        ov = getattr(self, "_photo_zoom_transition", None)
+        return bool(ov is not None and ov.is_running())
+
+    def _flush_darkroom_layout_for_viewer(self, host):
+        chain = [
+            self.header_widget,
+            self.header_widget.parentWidget(),
+            host.centralWidget() if hasattr(host, "centralWidget") else None,
+            getattr(host, "body_widget", None),
+            getattr(host, "main_stack", None),
+            self,
+            self.stack,
+        ]
+        for w in chain:
+            if w is not None and w.layout() is not None:
+                w.layout().activate()
+
+    def _finish_darkroom_open_zoom(self):
+        viewer = self.photo_viewer
+        if viewer.is_async_photo_pending():
+            preview_pm = viewer.consume_async_photo_load()
+            if preview_pm is None:
+                return False
+            overlay = getattr(self, "_photo_zoom_transition", None)
+            if overlay is not None and not preview_pm.isNull():
+                overlay.replace_photo(preview_pm)
+        viewer._zoom_transition_cover = False
+        viewer.repaint()
+        viewer.setFocus(Qt.OtherFocusReason)
+        return True
+
+    def _on_darkroom_async_photo_ready(self, path: str):
+        viewer = self.photo_viewer
+        if not viewer.has_ready_async_photo_load() or path != viewer.get_active_path():
+            return
+        overlay = getattr(self, "_photo_zoom_transition", None)
+        if overlay is not None and overlay.is_running() and not overlay.is_animating():
+            overlay.finish_transition_now()
+
+    def _finish_darkroom_close_zoom(self):
+        self.gallery.setFocus(Qt.OtherFocusReason)
+        self.gallery.viewport().repaint()
+
+    def _show_viewer_with_zoom_transition(self, index: QModelIndex, cover_path: str, deferred_photo: bool = False):
+        """遮罩已在原位上屏后：在遮罩下切到全图页，再放大到最终落点。"""
+        host = self.window() or self
+        overlay = self._ensure_photo_zoom_transition()
+        viewer = self.photo_viewer
+
+        thumb_pix = self.gallery.delegate.thumb_cache.get(cover_path)
+        if deferred_photo:
+            # 后台装载尚未开始：先换好暗房大图页，用缩略图立即放缩，后台并行解码/定位。
+            viewer._zoom_transition_cover = True
+            self.gallery_bar.setVisible(False)
+            self.viewer_bar.setVisible(True)
+            self.stack.setCurrentIndex(1)
+            self.sig_viewer_active.emit(True)
+            self._flush_darkroom_layout_for_viewer(host)
+            tgt_rect = _viewer_fit_rect_for_size_in_host(viewer, thumb_pix.size(), host)
+            if tgt_rect.isEmpty():
+                viewer._load_current_photo()
+                overlay.finish_transition_now()
+                return
+            preview_edge = overlay._display_pixels_for_rect(tgt_rect)
+            if not viewer.start_async_photo_load(preview_edge):
+                viewer._load_current_photo()
+                overlay.finish_transition_now()
+                return
+            overlay.animate_to(photo=thumb_pix, end_rect=tgt_rect, end_angle=0.0)
+            return
+
+        photo = viewer._get_display_pixmap()
+        if photo.isNull():
+            photo = viewer.current_pixmap
+        geom_size = (
+            thumb_pix.size()
+            if isinstance(thumb_pix, QPixmap) and not thumb_pix.isNull()
+            else photo.size()
+        )
+        src_rect, src_angle = _gallery_thumb_rect_in_host(
+            self.gallery, index, cover_path, geom_size, host
+        )
+
+        viewer._zoom_transition_cover = True
+        self.gallery_bar.setVisible(False)
+        self.viewer_bar.setVisible(True)
+        self.stack.setCurrentIndex(1)
+        self.sig_viewer_active.emit(True)
+        self._flush_darkroom_layout_for_viewer(host)
+
+        tgt_rect = _viewer_display_rect_in_host(viewer, host)
+
+        if photo.isNull() or src_rect.isEmpty() or tgt_rect.isEmpty():
+            overlay.finish_transition_now()
+            return
+
+        overlay.animate_to(
+            photo=photo,
+            end_rect=tgt_rect,
+            end_angle=0.0,
+        )
+
+
     def _on_item_double_clicked(self, index: QModelIndex):
-        if not index.isValid():
+        if not index.isValid() or self._is_photo_zoom_transition_running():
             return
         row = index.row()
         file_path = self.visible_photos[row]
         delegate = self.gallery.delegate
 
-        # 废片篓视图复审
-        if self.is_viewing_trash:
-            active_list = list(self.trash_photos)
-            cur_idx = active_list.index(file_path) if file_path in active_list else 0
-            self.photo_viewer.load_context(
-                cur_idx, active_list,
-                thumb_cache=delegate.thumb_cache,
-                is_marked=False,
-                is_trash_view=True
-            )
-            self.gallery_bar.setVisible(False)
-            self.viewer_bar.setVisible(True)
-            self.stack.setCurrentIndex(1)
-            self.sig_viewer_active.emit(True)
-            self.photo_viewer.setFocus()
-            return
+        vr = self.gallery.visualRect(index)
+        vp = self.gallery.viewport()
+        vp_h = max(1, vp.height())
+        y_vp = vr.center().y() if vr.isValid() else (vp_h / 2.0)
+        self._viewer_entry_snapshot = {
+            "cover_path": file_path,
+            "scroll_val": self.gallery.verticalScrollBar().value(),
+            "y_vp": y_vp,
+            "y_ratio": max(0.0, min(1.0, y_vp / float(vp_h))),
+            "vp_size": vp.size(),
+        }
 
-        show_unpicked_in_viewer = self.photo_viewer.cb_viewer_show_unpicked.isChecked()
-        if show_unpicked_in_viewer:
-            full_list = list(self.all_darkroom_photos)
-        else:
-            full_list = [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
-            if not full_list:
-                full_list = [file_path]
+        # 必须先同步升幕，再执行下面的 load_context / 换页。加载大图可能耗时，
+        # 期间遮罩上保留网格中真实显示的缩略图，底层怎么变都不可见。
+        host = self.window() or self
+        overlay = self._ensure_photo_zoom_transition()
+        thumb_pix = delegate.thumb_cache.get(file_path)
+        if not isinstance(thumb_pix, QPixmap) or thumb_pix.isNull():
+            thumb_pix = QPixmap()
+        src_rect, src_angle = _gallery_thumb_rect_in_host(
+            self.gallery, index, file_path,
+            thumb_pix.size() if not thumb_pix.isNull() else QSize(), host
+        )
+        self._viewer_opened_from_thumbnail = True
+        overlay.cover_transition(
+            opening=True,
+            photo=thumb_pix,
+            start_rect=src_rect,
+            start_angle=src_angle,
+            duration=280,
+            on_finished=self._finish_darkroom_open_zoom,
+        )
 
-        burst_group = delegate.burst_groups.get(file_path)
-        if burst_group and len(burst_group) > 1:
-            # 暗房对着连拍堆双击：直接进第一张，同时挂上暗房全卷作为穿透开关
-            first_photo = burst_group[0]
-            is_marked = first_photo in delegate.hidden_set
-            self.photo_viewer.load_context(
-                0, burst_group,
-                thumb_cache=delegate.thumb_cache,
-                is_marked=is_marked,
-                burst_group_photos=burst_group,
-                full_photo_list=full_list
-            )
-        else:
-            cur_idx = full_list.index(file_path) if file_path in full_list else 0
-            is_marked = file_path in delegate.hidden_set
-            self.photo_viewer.load_context(
-                cur_idx, full_list,
-                thumb_cache=delegate.thumb_cache,
-                is_marked=is_marked,
-                full_photo_list=full_list
-            )
+        can_async = (
+            not thumb_pix.isNull()
+            and not self.photo_viewer.is_eye_zoom_mode
+            and not self.photo_viewer.lock_viewport_on_switch
+        )
+        try:
+            # 废片篓视图复审
+            if self.is_viewing_trash:
+                active_list = list(self.trash_photos)
+                cur_idx = active_list.index(file_path) if file_path in active_list else 0
+                self.photo_viewer.load_context(
+                    cur_idx, active_list,
+                    thumb_cache=delegate.thumb_cache,
+                    is_marked=False,
+                    is_trash_view=True,
+                    defer_photo=can_async,
+                )
+                self._show_viewer_with_zoom_transition(index, file_path, deferred_photo=can_async)
+                return
 
-        self.gallery_bar.setVisible(False)
-        self.viewer_bar.setVisible(True)
-        self.stack.setCurrentIndex(1)
-        self.sig_viewer_active.emit(True)
-        self.photo_viewer.setFocus()
+            show_unpicked_in_viewer = self.photo_viewer.cb_viewer_show_unpicked.isChecked()
+            if show_unpicked_in_viewer:
+                full_list = list(self.all_darkroom_photos)
+            else:
+                full_list = [p for p in self.all_darkroom_photos if p not in delegate.hidden_set]
+                if not full_list:
+                    full_list = [file_path]
+
+            burst_group = delegate.burst_groups.get(file_path)
+            if burst_group and len(burst_group) > 1:
+                # 暗房对着连拍堆双击：直接进第一张，同时挂上暗房全卷作为穿透开关
+                first_photo = burst_group[0]
+                is_marked = first_photo in delegate.hidden_set
+                self.photo_viewer.load_context(
+                    0, burst_group,
+                    thumb_cache=delegate.thumb_cache,
+                    is_marked=is_marked,
+                    burst_group_photos=burst_group,
+                    full_photo_list=full_list,
+                    defer_photo=can_async,
+                )
+            else:
+                cur_idx = full_list.index(file_path) if file_path in full_list else 0
+                is_marked = file_path in delegate.hidden_set
+                self.photo_viewer.load_context(
+                    cur_idx, full_list,
+                    thumb_cache=delegate.thumb_cache,
+                    is_marked=is_marked,
+                    full_photo_list=full_list,
+                    defer_photo=can_async,
+                )
+
+            self._show_viewer_with_zoom_transition(index, file_path, deferred_photo=can_async)
+        except Exception:
+            self._viewer_opened_from_thumbnail = False
+            if self.stack.currentIndex() == 1:
+                # 已切到检视器：走正常收尾亮出当前大图。
+                overlay.finish_transition_now()
+            else:
+                # 底层还停在暗房网格页，撤掉遮罩恢复操作，避免永久卡在“加载中”。
+                overlay.cancel_transition()
+            raise
 
     def _on_viewer_filter_mode_toggled(self, show_all: bool):
         delegate = self.gallery.delegate
@@ -9113,13 +12807,168 @@ class DarkroomPageWidget(QWidget):
 
         self._refresh_darkroom_view()
 
+    def _apply_return_scroll_position_darkroom(self, model_index: QModelIndex, target_p: str, snap: dict | None):
+        bar = self.gallery.verticalScrollBar()
+        vp = self.gallery.viewport()
+        self.gallery.executeDelayedItemsLayout()
+
+        if snap is None:
+            self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+            return
+
+        if target_p == snap.get("cover_path"):
+            if vp.size() == snap.get("vp_size"):
+                target_val = max(bar.minimum(), min(bar.maximum(), int(snap["scroll_val"])))
+                bar.setValue(target_val)
+            else:
+                desired_y = snap["y_ratio"] * max(1, vp.height())
+                r_now = self.gallery.visualRect(model_index)
+                if r_now.isValid():
+                    delta_y = r_now.center().y() - desired_y
+                    target_val = max(bar.minimum(), min(bar.maximum(), int(round(bar.value() + delta_y))))
+                    bar.setValue(target_val)
+                else:
+                    self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+        else:
+            saved_val = max(bar.minimum(), min(bar.maximum(), int(snap["scroll_val"])))
+            bar.setValue(saved_val)
+            r_now = self.gallery.visualRect(model_index)
+            if not (r_now.isValid() and vp.rect().contains(r_now)):
+                self.gallery.scrollTo(model_index, QAbstractItemView.PositionAtCenter)
+
+    def _select_and_center_darkroom_photo(self, target_p: str):
+        snap = getattr(self, "_viewer_entry_snapshot", None)
+        self._viewer_entry_snapshot = None
+        if not target_p:
+            return QModelIndex()
+        for cov, grp in self.gallery.delegate.burst_groups.items():
+            if target_p in grp:
+                target_p = cov
+                break
+        target_row = -1
+        for r in range(self.model.rowCount()):
+            p, is_dir = self.model.get_item(r)
+            if p == target_p and not is_dir:
+                target_row = r
+                break
+        if target_row < 0:
+            return QModelIndex()
+
+        model_index = self.model.index(target_row, 0)
+        sm = self.gallery.selectionModel()
+        if sm is not None:
+            sm.setCurrentIndex(
+                model_index,
+                QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Current,
+            )
+        else:
+            self.gallery.setCurrentIndex(model_index)
+        self.gallery.doItemsLayout()
+        self._apply_return_scroll_position_darkroom(model_index, target_p, snap)
+        if not self._is_photo_zoom_transition_running():
+            self.gallery.setFocus()
+        return model_index
+
+    def _restore_darkroom_from_viewer(self, target_p: str, freeze: bool = True):
+        """把暗房界面从全图页切回网格并恢复原缩略图位置，返回落点 model index。"""
+        win = self.window()
+        host = win if win is not None else self
+        vp = self.gallery.viewport()
+        restored_index = QModelIndex()
+        if freeze:
+            host.setUpdatesEnabled(False)
+            vp.setUpdatesEnabled(False)
+        try:
+            # 【核心切换】从大图退回时，先关细轨再开画廊工具栏
+            self.viewer_bar.setVisible(False)
+            self.gallery_bar.setVisible(True)
+            self.stack.setCurrentIndex(0)
+            self.sig_viewer_active.emit(False)
+            self._refresh_darkroom_view()
+
+            # 自顶向下把整条布局链一次压实
+            chain = [
+                self.header_widget,
+                self.header_widget.parentWidget(),
+                host.centralWidget() if hasattr(host, "centralWidget") else None,
+                getattr(host, "body_widget", None),
+                getattr(host, "main_stack", None),
+                self,
+                self.dark_container,
+            ]
+            for w in chain:
+                if w is not None and w.layout() is not None:
+                    w.layout().activate()
+
+            self.gallery.recalculate_grid()
+            restored_index = self._select_and_center_darkroom_photo(target_p)
+        finally:
+            if freeze:
+                def _finish_unfreeze():
+                    vp.setUpdatesEnabled(True)
+                    host.setUpdatesEnabled(True)
+                    vp.update()
+                QTimer.singleShot(16, _finish_unfreeze)
+        return restored_index
+
     def _on_viewer_back(self, return_index: int):
-        # 【核心切换】从大图退回时，恢复画廊工具栏，隐藏检视细轨
-        self.gallery_bar.setVisible(True)
-        self.viewer_bar.setVisible(False)
-        self.stack.setCurrentIndex(0)
-        self.sig_viewer_active.emit(False)
-        self._refresh_darkroom_view()
+        target_p = self.photo_viewer.get_active_path()
+        if not target_p and 0 <= return_index < len(self.photo_viewer.photo_list):
+            target_p = self.photo_viewer.photo_list[return_index]
+
+        if self._is_photo_zoom_transition_running():
+            return
+        from_thumbnail = bool(getattr(self, "_viewer_opened_from_thumbnail", False))
+        self._viewer_opened_from_thumbnail = False
+
+        if from_thumbnail:
+            host = self.window() or self
+            overlay = self._ensure_photo_zoom_transition()
+            photo = self.photo_viewer._get_display_pixmap()
+            if photo.isNull():
+                photo = self.photo_viewer.current_pixmap
+
+            start_rect = _viewer_display_rect_in_host(self.photo_viewer, host)
+
+            if photo.isNull() or start_rect.isEmpty():
+                self._restore_darkroom_from_viewer(target_p, freeze=False)
+                self._finish_darkroom_close_zoom()
+                return
+
+            # 先原位盖住当前大图并同步上屏，再在遮罩下面恢复暗房网格。
+            overlay.cover_transition(
+                opening=False,
+                photo=photo,
+                start_rect=start_rect,
+                start_angle=0.0,
+                duration=220,
+                on_finished=self._finish_darkroom_close_zoom,
+            )
+            restored_index = self._restore_darkroom_from_viewer(target_p, freeze=False)
+
+            if restored_index.isValid():
+                cover_path, _is_dir = self.model.get_item(restored_index.row())
+                thumb_pix = self.gallery.delegate.thumb_cache.get(cover_path)
+                geom_size = (
+                    thumb_pix.size()
+                    if isinstance(thumb_pix, QPixmap) and not thumb_pix.isNull()
+                    else photo.size()
+                )
+                tgt_rect, tgt_angle = _gallery_thumb_rect_in_host(
+                    self.gallery, restored_index, cover_path, geom_size, host
+                )
+                if not tgt_rect.isEmpty():
+                    overlay.animate_to(
+                        photo=photo,
+                        end_rect=tgt_rect,
+                        end_angle=tgt_angle,
+                    )
+                    return
+
+            overlay.finish_transition_now()
+            return
+
+        self._restore_darkroom_from_viewer(target_p, freeze=True)
 
     def _on_export_clicked(self):
         delegate = self.gallery.delegate
@@ -9224,6 +13073,7 @@ class DarkroomPageWidget(QWidget):
         if photo_path in group_photos:
             photo_idx = group_photos.index(photo_path)
             is_marked = photo_path in self.gallery.delegate.hidden_set
+            self._viewer_opened_from_thumbnail = False
             self.photo_viewer.load_context(
                 photo_idx, group_photos,
                 thumb_cache=self.gallery.delegate.thumb_cache,
@@ -9248,4 +13098,3 @@ class RawGalleryPageWidget(AlbumPageWidget):
         super().__init__(parent)
         self.edit_address.setPlaceholderText("输入或粘贴 RAW 目录路径，回车秒级跳转 (仅识别 CR3/CR2/ARW/NEF/DNG/ORF/RW2)...")
         self.lbl_stats.setText("RAW 素材: 0 项")
-
